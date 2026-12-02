@@ -8,7 +8,13 @@
 //
 // Nothing is sent without --send. Guards: chain 84532 only; a send must go to a contract of the deployment, a recorded
 // vault or its token, or one this run's own launch created (a contract deploy only during that launch); at most 0.02 ETH
-// a send and 0.06 ETH a run; at most 90 sends a run; one send at a time per key. Playground sessions are never opened.
+// a send and 0.06 ETH a run in what the page and the script send; gas top-ups from the deployer to the run's own keys
+// counted apart, at most 0.025 ETH each and 0.1 ETH a run; at most 90 sends a run, top-ups included; one send at a time
+// per key. Playground sessions are never opened.
+//
+// Two runs at once each need an --out of their own (a second run on one --out is refused: each would overwrite the
+// other's state.json) and keys of their own: --launcher launch gives stage A a key apart from the deployer, whose only
+// send in that run is the launch key's top-up at the start. Stages R and P act as the wallet that launched AUDT.
 //
 // Stages (inventory numbers from the Base Sepolia write audit):
 //   B  CVQ curator change: propose the keeper key, cancel, propose again (900 s timelock starts)
@@ -29,7 +35,7 @@
 //   P  the picker keeps the launch: open Launch, then a fresh load lists AUDT (no new launch)
 //   Y  a Sell 1 with its approval: "Yours" lists both transactions
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type BrowserContext, type Locator, type Page, chromium } from "playwright-core";
 import {
@@ -73,7 +79,7 @@ const RPC = opt("rpc", process.env.BASE_SEPOLIA_RPC_URL ?? "https://sepolia.base
 const STAGES = opt("stages", "B,D,C,E,T,A,F1,K,H,R,F2,G,J").split(",");
 const OUT = opt("out", join(process.cwd(), ".audit-writes"));
 const HEADED = argv.includes("--headed");
-/** The wallet stage A launches from: the deployer, or `launch`, a key of its own (so it can run beside stage R). */
+/** The wallet stage A launches from: the deployer, or `launch`, a key of its own (its nonces apart from the deployer's). */
 const LAUNCHER = opt("launcher", "deployer");
 
 const ROOT = join(process.cwd(), "..");
@@ -88,6 +94,9 @@ const PER_SEND = parseEther("0.02");
 const PER_RUN = parseEther("0.06");
 const MAX_SENDS = 90;
 const TOP_UP = parseEther("0.01");
+// Gas for the run's own keys: it stays with keys derived from the same PRIVATE_KEY, so it has a budget of its own.
+const TOP_UP_MAX = parseEther("0.025");
+const TOP_UPS_PER_RUN = parseEther("0.1");
 
 // ---------------------------------------------------------------- keys (never printed)
 
@@ -120,16 +129,39 @@ type Sent = { stage: string; step: string; wallet: Label; to: string | null; fn:
 type State = {
   sends: Sent[];
   spentWei: string;
-  audt?: { vault: Address; token: Address; auction: Address; registeredAt: string };
+  /** `by`: the wallet that launched it, its curator and the holder of its tokens (the deployer when not recorded) */
+  audt?: { vault: Address; token: Address; auction: Address; registeredAt: string; by?: Label };
   proposedAt?: Record<string, number>;
   results: { stage: string; step: string; ok: boolean; note: string }[];
 };
 mkdirSync(join(OUT, "shots"), { recursive: true });
+// One run per --out: two would each write state.json from their own memory, and one's sends would vanish from it.
+const LOCK = join(OUT, "run.lock");
+const alive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+};
+const holder = existsSync(LOCK) ? Number(readFileSync(LOCK, "utf8")) : 0;
+if (holder && holder !== process.pid && alive(holder)) throw new Error(`Another audit:writes run (pid ${holder}) is using ${OUT}: give this one an --out of its own`);
+writeFileSync(LOCK, String(process.pid));
+process.on("exit", () => {
+  try {
+    if (readFileSync(LOCK, "utf8") === String(process.pid)) unlinkSync(LOCK);
+  } catch {
+    /* gone already */
+  }
+});
 const STATE_FILE = join(OUT, "state.json");
 const state: State = existsSync(STATE_FILE) ? JSON.parse(readFileSync(STATE_FILE, "utf8")) : { sends: [], spentWei: "0", results: [] };
 const save = () => writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));
 let runSpent = 0n;
 let runSends = 0;
+let runToppedUp = 0n;
+let runTopUps = 0;
 let stage = "";
 let step = "";
 
@@ -225,7 +257,13 @@ async function topUp(who: Label, floor = parseEther("0.008"), amount = TOP_UP) {
   const bal = await pub.getBalance({ address: addr(who) });
   if (bal >= floor) return;
   if (!SEND) throw new Error("--send is needed to top up keys");
+  if (amount > TOP_UP_MAX) throw new Error(`A top-up of ${formatEther(amount)} ETH is above the audit's ${formatEther(TOP_UP_MAX)} ETH cap`);
+  if (runToppedUp + amount > TOP_UPS_PER_RUN) throw new Error(`The audit's ${formatEther(TOP_UPS_PER_RUN)} ETH of top-ups for this run is spent`);
+  if (runSends >= MAX_SENDS) throw new Error("The audit's send budget for this run is spent");
   const hash = await serial("deployer", () => wallets.deployer.sendTransaction({ account: accounts.deployer, chain: baseSepolia, to: addr(who), value: amount } as never));
+  runSends++;
+  runTopUps++;
+  runToppedUp += amount;
   await pub.waitForTransactionReceipt({ hash, timeout: 180_000 });
   state.sends.push({ stage, step: `top up ${who}`, wallet: "deployer", to: addr(who).toLowerCase(), fn: "transfer", value: formatEther(amount), hash, status: "success" });
   save();
@@ -573,7 +611,7 @@ function noteAudt(launch: { launch?: { vault?: string; token?: string; auction?:
   const l = launch?.launch;
   const reg = state.sends.filter((s) => s.stage === "A" && s.fn === "initializeDistribution" && s.status === "success").at(-1);
   if (!l?.vault || !l.token || !l.auction || !reg?.block) return;
-  state.audt = { vault: l.vault as Address, token: l.token as Address, auction: l.auction as Address, registeredAt: reg.block };
+  state.audt = { vault: l.vault as Address, token: l.token as Address, auction: l.auction as Address, registeredAt: reg.block, by: LAUNCHER as Label };
   for (const a of [l.vault, l.token, l.auction]) allow.add(a.toLowerCase());
   save();
 }
@@ -742,13 +780,16 @@ async function stageH() {
 async function stageR() {
   if (!state.audt) return result(false, "no AUDT launch in the run state: run stage A first");
   const a = state.audt;
+  // the wallet that launched AUDT: its curator (for a deeper reserve) and the holder of its tokens (for the sale)
+  const by: Label = a.by ?? "deployer";
+  if (by !== "deployer") await topUp(by, parseEther("0.02"), parseEther("0.025"));
   for (const x of [a.vault, a.token, a.auction]) allow.add(x.toLowerCase());
   const record = [{ vault: a.vault, token: a.token, symbol: "AUDT", auction: a.auction, createdAtBlock: Number(a.registeredAt), adopted: true, spans: [] }];
   const net = ((await (await fetch(`${URL_BASE}/api/chain?net=base-sepolia`, { cache: "no-store" })).json()) as { network: Network }).network;
   const ctx = createChainCtx(net);
   const send = async (label: string, to: Address, data: Hex, value = 0n) => {
     step = `script: ${label}`;
-    const r = await guardedSend("deployer", { to, data, value: toHex(value) });
+    const r = await guardedSend(by, { to, data, value: toHex(value) });
     if (!r.result) throw new Error(`${label}: ${r.error?.message}`);
     const rc = await pub.waitForTransactionReceipt({ hash: r.result, timeout: 240_000 });
     const s = state.sends.find((x) => x.hash === r.result);
@@ -774,7 +815,7 @@ async function stageR() {
     const target = toPrice(v.quoteIs0, info[1]);
     for (let i = 0; i < 4 && v.spotTick < target - 1; i++) {
       const probe = swapCall(ctx, v, true, parseEther("0.019"), target);
-      const sim = await pub.simulateContract({ account: addr("deployer"), address: probe.address, abi: probe.abi, functionName: probe.functionName, args: probe.args, value: probe.value } as never);
+      const sim = await pub.simulateContract({ account: addr(by), address: probe.address, abi: probe.abi, functionName: probe.functionName, args: probe.args, value: probe.value } as never);
       const paid = paidIn0(sim.result as bigint);
       const cost = paid >= parseEther("0.019") ? parseEther("0.019") : paid === 0n ? 1_000_000_000n : (paid * 1005n) / 1000n;
       const buy = swapCall(ctx, v, true, cost, target);
@@ -792,7 +833,7 @@ async function stageR() {
     const target = toPrice(v.quoteIs0, recorded);
     if (v.spotTick >= target - 1) break; // at or above it: only the average has to follow, and a buy only moves up
     const probe = swapCall(ctx, v, true, parseEther("0.019"), target);
-    const sim = await pub.simulateContract({ account: addr("deployer"), address: probe.address, abi: probe.abi, functionName: probe.functionName, args: probe.args, value: probe.value } as never);
+    const sim = await pub.simulateContract({ account: addr(by), address: probe.address, abi: probe.abi, functionName: probe.functionName, args: probe.args, value: probe.value } as never);
     const paid = paidIn0(sim.result as bigint);
     // Through empty ticks the move costs nothing, yet it must still be sent: a token amount moves spot to the limit.
     const cost = paid >= parseEther("0.019") ? parseEther("0.019") : paid === 0n ? 1_000_000_000n : (paid * 1005n) / 1000n;
@@ -803,19 +844,21 @@ async function stageR() {
   if (!v.guard.ok) v = await waitGuard("waiting for the average");
   await check(v.guard.ok, `spot ${v.spotTick}, average ${v.twap}, support ${v.support.have} (needs ${v.support.need})`);
   step = "a sell-off that strands support while a restore settles";
-  let crash = await findCrash(ctx, v, addr("deployer"), addr("keeper"));
+  let crash = await findCrash(ctx, v, addr(by), addr("keeper"));
   if (!crash) {
     // Every bid within one band of the price: give the reserve the depth restore exists for, as the curator would.
+    const curator = await vaultRead<Address>(a.vault, "curator");
+    if (!same(curator, addr(by))) return result(false, `the reserve needs a reshape, but AUDT's curator is ${curator}, not the ${by} key that launched it`);
     const d = deepenReserve(v);
     await send("the curator spreads half the reserve four bands deep", a.vault, encodeFunctionData({ abi: abis.covenantVaultAbi, functionName: "reshape", args: [d.cuts, d.legs, NEVER] } as never));
     v = await waitGuard("after the deeper reserve");
-    crash = await findCrash(ctx, v, addr("deployer"), addr("keeper"));
+    crash = await findCrash(ctx, v, addr(by), addr("keeper"));
   }
   if (!crash) return result(false, "the crash finder found no sell-off that strands support with a restore that settles");
   result(true, `depth ${crash.depth} ticks: sells ${formatEther(crash.sold)} AUDT; support then ${crash.after.support.have} (needs ${crash.after.support.need}); restore → ${crash.restore?.supportAfter}`);
-  const budget = (await pub.readContract({ address: a.token, abi: abis.testTokenAbi, functionName: "balanceOf", args: [addr("deployer")] })) as bigint;
+  const budget = (await pub.readContract({ address: a.token, abi: abis.testTokenAbi, functionName: "balanceOf", args: [addr(by)] })) as bigint;
   const sale = swapCall(ctx, v, false, budget, v.spotTick - crash.depth);
-  const allowance = (await pub.readContract({ address: a.token, abi: abis.testTokenAbi, functionName: "allowance", args: [addr("deployer"), sale.address] })) as bigint;
+  const allowance = (await pub.readContract({ address: a.token, abi: abis.testTokenAbi, functionName: "allowance", args: [addr(by), sale.address] })) as bigint;
   if (allowance < budget) await send("approve the router for the sale", a.token, encodeFunctionData({ abi: abis.testTokenAbi, functionName: "approve", args: [sale.address, maxUint256] }));
   await send(`sell AUDT down ${crash.depth} ticks`, sale.address, encodeFunctionData({ abi: sale.abi, functionName: sale.functionName, args: sale.args } as never), sale.value);
   step = "restore from the Keep page once the crash has held";
@@ -869,7 +912,7 @@ async function stageG() {
 /** The picker keeps a launch adopted from the Launch page: open Launch once, then a fresh load lists it (gap 2). */
 async function stageP() {
   if (!state.audt) return result(false, "no AUDT launch in the run state: run stage A first");
-  const who = LAUNCHER as Label;
+  const who = state.audt.by ?? (LAUNCHER as Label);
   const w = await wallet(who);
   step = "the Launch page remembers its adopted launch";
   await go(w, "/launch");
@@ -940,7 +983,11 @@ async function main() {
     ...state.sends.map((s) => `| ${s.stage} | ${s.step} | ${s.wallet} | ${s.fn} | ${s.value} | ${s.hash} | ${s.status ?? "?"} |`),
   ].join("\n");
   writeFileSync(join(OUT, "report.md"), md);
-  console.log(`\nthis run: ${runSends} sends, ${formatEther(runSpent)} ETH in values; all runs: ${state.sends.length} sends, ${formatEther(BigInt(state.spentWei))} ETH`);
+  const toppedUp = state.sends.filter((s) => s.step.startsWith("top up")).reduce((t, s) => t + parseEther(s.value), 0n);
+  console.log(
+    `\nthis run: ${runSends} sends (${runTopUps} of them top-ups), ${formatEther(runSpent)} ETH in values, ${formatEther(runToppedUp)} ETH of top-ups;` +
+      ` all runs: ${state.sends.length} sends, ${formatEther(BigInt(state.spentWei))} ETH in values, ${formatEther(toppedUp)} ETH of top-ups`,
+  );
   console.log(`report: ${join(OUT, "report.md")}`);
 }
 

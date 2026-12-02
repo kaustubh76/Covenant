@@ -2,7 +2,7 @@
 
 import clsx from "clsx";
 import Link from "next/link";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { type Hex, TransactionReceiptNotFoundError } from "viem";
 import { createChainCtx } from "@/chain/client";
 import { shortAddress } from "@/chain/accounts";
@@ -380,10 +380,14 @@ function Yours({ explorer }: { explorer: string }) {
   const rows = useMemo(() => list.slice(0, SENT_KEPT), [list]);
   // Each one's outcome, read again from its receipt: what this browser saw when it sent it may have been "not mined yet".
   const [onChain, setOnChain] = useState<Record<string, "success" | "reverted" | "pending">>({});
+  // The ones whose receipt has been read as mined: their outcome is final, so a new line (a launch adds one per step, and
+  // another tab's sends arrive too) asks only for the rest.
+  const mined = useRef(new Set<string>());
   // asked again while any is still not mined
   const [again, setAgain] = useState(0);
   useEffect(() => {
-    if (!rows.length) return;
+    const todo = rows.filter((t) => !mined.current.has(t.hash));
+    if (!todo.length) return;
     let live = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     void (async () => {
@@ -391,17 +395,23 @@ function Yours({ explorer }: { explorer: string }) {
       if (!res?.network || res.state !== "ready") return;
       const ctx = createChainCtx(res.network);
       const read = await Promise.all(
-        rows.map((t) =>
+        todo.map((t) =>
           ctx.pub
             .getTransactionReceipt({ hash: t.hash })
             .then((r) => [t.hash, r.status === "success" ? "success" : "reverted"] as const)
             .catch((e: unknown) => [t.hash, e instanceof TransactionReceiptNotFoundError ? "pending" : null] as const),
         ),
       );
-      if (!live) return;
       const known = read.filter((x): x is readonly [Hex, "success" | "reverted" | "pending"] => x[1] !== null);
-      setOnChain(Object.fromEntries(known));
-      if (known.some(([, st]) => st === "pending")) timer = setTimeout(() => live && setAgain((n) => n + 1), 15_000);
+      // Kept even when a newer list has started its own read: what a receipt said stays true. Only a "not mined yet" from
+      // a read that answered late never overwrites a hash another read has already found mined.
+      for (const [hash, st] of known) if (st !== "pending") mined.current.add(hash);
+      setOnChain((prev) => {
+        const next = { ...prev };
+        for (const [hash, st] of known) if (st !== "pending" || !mined.current.has(hash)) next[hash] = st;
+        return next;
+      });
+      if (live && known.some(([, st]) => st === "pending")) timer = setTimeout(() => live && setAgain((n) => n + 1), 15_000);
     })();
     return () => {
       live = false;
