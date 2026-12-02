@@ -5,6 +5,7 @@ import { BOUNTY_MAX_BPS, IDLE_BPS } from "@/chain/constants";
 import { ticksBelowPct, ticksToPct } from "@/chain/price";
 import type { Terms } from "@/chain/terms";
 import { Seal } from "@/components/shell/AppShell";
+import { fact } from "@/lib/fact";
 import { duration, pct } from "@/lib/format";
 
 /** How far above a price `ticks` reaches, and how far below: a band under the TWAP is measured downward. */
@@ -16,7 +17,9 @@ const down = (ticks: number) => `${ticksBelowPct(ticks).toFixed(1)}%`;
  * vault's own (`vault.terms()`), or a draft's before it exists; `symbol` is its token's. The quote is ETH unless said
  * otherwise: the app reads ETH-quoted vaults only (chain/view.ts UnsupportedQuote).
  */
-export function TermsCard({ terms: t, symbol, quote = "ETH", compact }: { terms: Terms; symbol: string; quote?: string; compact?: boolean }) {
+export function TermsCard({ terms: t, symbol, quote = "ETH", compact, factBlock }: { terms: Terms; symbol: string; quote?: string; compact?: boolean; factBlock?: bigint }) {
+  // A vault's own terms, read at `factBlock`, are marked for `npm run audit:ui` (lib/fact.ts); a draft's never are.
+  const m = (field: keyof Terms) => (factBlock === undefined ? {} : fact(`vault.terms.${field}`, t[field], factBlock));
   const rows: [string, React.ReactNode][] = [
     [
       "Conservation",
@@ -27,44 +30,51 @@ export function TermsCard({ terms: t, symbol, quote = "ETH", compact }: { terms:
     [
       "Support",
       <>
-        At least <b>{pct(t.supportBps, 0)}</b> of the vault&apos;s {quote} bids within <b>{down(t.supportBandTicks)}</b> below the average price.
+        At least <b {...m("supportBps")}>{pct(t.supportBps, 0)}</b> of the vault&apos;s {quote} bids within <b {...m("supportBandTicks")}>{down(t.supportBandTicks)}</b> below the average price.
       </>,
     ],
     [
       "Pace",
       <>
-        At most <b>{pct(t.paceBps, 0)}</b> of vault value moves at once, from an allowance that refills by that much every <b>{duration(t.epochLength)}</b>: no more than twice that within any one{" "}
+        At most <b {...m("paceBps")}>{pct(t.paceBps, 0)}</b> of vault value moves at once, from an allowance that refills by that much every <b {...m("epochLength")}>{duration(t.epochLength)}</b>: no more than twice that within any one{" "}
         {duration(t.epochLength)}. The first epoch after adoption is free, so the seed can be placed.
       </>,
     ],
     [
       "Guard",
       <>
-        Nothing is reshaped, restored or deposited while spot is more than <b>{t.guardTicks.toLocaleString("en-US")} ticks</b> (about {up(t.guardTicks)}) from its <b>{duration(t.twapWindow)}</b> average.
+        Nothing is reshaped, restored or deposited while spot is more than <b {...m("guardTicks")}>{t.guardTicks.toLocaleString("en-US")} ticks</b> (about {up(t.guardTicks)}) from its{" "}
+        <b {...m("twapWindow")}>{duration(t.twapWindow)}</b> average.
       </>,
     ],
     [
       "Anchor",
       <>
-        No bid above the Anchor plus the guard. The Anchor drops with the price at once and climbs at most <b>{up(t.supportBandTicks)}</b> per <b>{duration(t.epochLength)}</b>.
+        No bid above the Anchor plus the guard. The Anchor drops with the price at once and climbs at most <b {...m("supportBandTicks")}>{up(t.supportBandTicks)}</b> per{" "}
+        <b {...m("epochLength")}>{duration(t.epochLength)}</b>.
       </>,
     ],
     [
       "Lock",
       <>
-        Issuer principal locked <b>{duration(t.lockDuration)}</b> from launch, then released evenly over <b>{duration(t.vestDuration)}</b>.
+        Issuer principal locked <b {...m("lockDuration")}>{duration(t.lockDuration)}</b> from launch, then released evenly over <b {...m("vestDuration")}>{duration(t.vestDuration)}</b>.
       </>,
     ],
     [
       "Curator",
       <>
-        Replacing the curator takes <b>{duration(t.curatorTimelock)}</b>. The curator earns <b>{pct(t.curatorFeeBps, 0)}</b> of swap fees and owns nothing else.
+        Replacing the curator takes <b {...m("curatorTimelock")}>{duration(t.curatorTimelock)}</b>. The curator earns <b {...m("curatorFeeBps")}>{pct(t.curatorFeeBps, 0)}</b> of swap fees and owns nothing
+        else.
       </>,
     ],
     [
       "Restore",
       <>
-        Anyone may put support back when it lapses, for a bounty of up to <b>{Number(formatEther(t.bounty))} {quote}</b>, and never more than {pct(BOUNTY_MAX_BPS, 0)} of the {quote} the restore moves.
+        Anyone may put support back when it lapses, for a bounty of up to{" "}
+        <b {...m("bounty")}>
+          {Number(formatEther(t.bounty))} {quote}
+        </b>
+        , and never more than {pct(BOUNTY_MAX_BPS, 0)} of the {quote} the restore moves.
       </>,
     ],
   ];
@@ -73,7 +83,7 @@ export function TermsCard({ terms: t, symbol, quote = "ETH", compact }: { terms:
       <div className="flex items-center justify-between gap-4 border-b border-line px-5 py-4">
         <div>
           <div className="eyebrow">
-            The covenant · {symbol}/{quote}
+            The covenant · <span {...(factBlock === undefined ? {} : fact("token.symbol", symbol, factBlock))}>{symbol}</span>/{quote}
           </div>
           <div className="display mt-0.5 text-[26px] leading-tight text-ink">Terms of the lock</div>
         </div>

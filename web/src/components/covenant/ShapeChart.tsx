@@ -4,6 +4,7 @@ import { motion } from "framer-motion";
 import { useMemo, useRef, useState } from "react";
 import { holdingsAtPrice, priceAt } from "@/chain/price";
 import type { VaultView } from "@/chain/view";
+import { fact } from "@/lib/fact";
 import { amt, axisPrice, price } from "@/lib/format";
 import { useWidth } from "@/lib/useSize";
 
@@ -87,8 +88,14 @@ export function ShapeChart({
   minAskLower,
   caption,
   showAnchor = true,
+  factBlock,
 }: {
   world: ShapeSource;
+  /**
+   * The block `world` was read at, when it is the vault as read and not a preview: its spot and TWAP are then marked for
+   * `npm run audit:ui` (lib/fact.ts). A simulated or sketched layout leaves it out, so a preview is never checked as state.
+   */
+  factBlock?: bigint;
   /** Draw this layout as an outline behind the main shape (e.g. the layout before a change). */
   ghost?: ShapeSource;
   height?: number;
@@ -144,6 +151,7 @@ export function ShapeChart({
   const merged = Math.abs(xSpot - xTwap) < 74;
   // Clamped by its own width, so a long testnet price never runs off the chart's right edge (about 0.6em a character).
   const mergedLabel = `Spot ${price(priceAt(spot))} · TWAP ${price(priceAt(twap))}`;
+  const marked = (key: string, raw: number) => (factBlock === undefined ? {} : fact(key, raw, factBlock));
   const mergedLabelW = mergedLabel.length * 6.6;
   const inView = (p: number) => p > lo && p < hi;
   const hovered = hover !== null ? segs.find((s) => hover >= s.from && hover < s.to) : undefined;
@@ -267,15 +275,15 @@ export function ShapeChart({
         <line x1={xSpot} x2={xSpot} y1={padT - 4} y2={base} stroke="var(--ink)" />
         {merged ? (
           <text x={Math.min(W - mergedLabelW - 4, Math.max(4, xSpot + 6))} y={padT - 14} fontSize={11} fill="var(--ink)" className="num">
-            {mergedLabel}
+            Spot <tspan {...marked("vault.spotPrice", priceAt(spot))}>{price(priceAt(spot))}</tspan> · TWAP <tspan {...marked("vault.twapPrice", priceAt(twap))}>{price(priceAt(twap))}</tspan>
           </text>
         ) : (
           <>
             <text x={xSpot + (xSpot > xTwap ? 6 : -6)} y={padT - 14} fontSize={11} fill="var(--ink)" textAnchor={xSpot > xTwap ? "start" : "end"} className="num">
-              Spot {price(priceAt(spot))}
+              Spot <tspan {...marked("vault.spotPrice", priceAt(spot))}>{price(priceAt(spot))}</tspan>
             </text>
             <text x={xTwap + (xSpot > xTwap ? -6 : 6)} y={padT - 14} fontSize={11} fill="var(--accent)" textAnchor={xSpot > xTwap ? "end" : "start"} className="num">
-              TWAP {price(priceAt(twap))}
+              TWAP <tspan {...marked("vault.twapPrice", priceAt(twap))}>{price(priceAt(twap))}</tspan>
             </text>
           </>
         )}

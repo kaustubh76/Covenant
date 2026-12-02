@@ -10,6 +10,7 @@ import { NeedsChain } from "@/components/chain/NeedsChain";
 import { ActivityFeed } from "@/components/covenant/ActivityFeed";
 import { RuleRail } from "@/components/covenant/RuleRail";
 import { ShapeChart, ShapeLegend } from "@/components/covenant/ShapeChart";
+import { RangePrices } from "@/components/covenant/RangePrices";
 import { TermsCard } from "@/components/covenant/TermsCard";
 import { VaultPicker } from "@/components/covenant/VaultPicker";
 import { Num, PageHeader, Panel, Row, Stat, Tag } from "@/components/ui";
@@ -62,21 +63,33 @@ export default function VaultPage() {
       />
 
       <div className="grid grid-cols-2 gap-x-8 gap-y-6 border-y border-line py-6 md:grid-cols-4">
-        <Stat label="Price" value={<Num value={priceAt(v.spot)} format={(x) => price(x)} />} unit={q} />
+        <Stat
+          label="Price"
+          value={
+            <span {...fact("vault.spotPrice", priceAt(v.spot), v.block)}>
+              <Num value={priceAt(v.spot)} format={(x) => price(x)} />
+            </span>
+          }
+          unit={q}
+        />
         <Stat label="Vault value" value={<span {...fact("vault.totalValue", v.value, v.block)}><Num value={v.value} format={(x) => amt(x)} /></span>} unit={q} sub="Valued at the time-weighted price" />
         {/* A rule of the contract, not a reading: reshape is the only curator-only function, and the curator is paid only its own fee balance (lib/curator.test.ts). */}
         <Stat label="The curator can take out" value="Fees only" sub="Its share of swap fees: no function pays it the liquidity" tone="pass" />
         <Stat
           label="Support in band"
           value={<span {...fact("vault.supportBps", v.support.have, v.block)}><Num value={v.support.have} format={(x) => pct(x)} /></span>}
-          sub={`Minimum ${pct(v.support.need, 0)}`}
+          sub={
+            <>
+              Minimum <span {...fact("vault.supportNeedBps", v.support.need, v.block)}>{pct(v.support.need, 0)}</span>
+            </>
+          }
           tone={v.support.have >= v.support.need ? undefined : "breach"}
         />
       </div>
 
       <div className="mt-6 space-y-6">
         <Panel eyebrow="Liquidity shape" title="Where the vault is bidding and asking">
-          <ShapeChart world={v} height={340} />
+          <ShapeChart world={v} height={340} factBlock={v.block} />
           <div className="mt-3">
             <ShapeLegend />
           </div>
@@ -108,9 +121,15 @@ export default function VaultPage() {
                               {d.kind}
                             </span>
                           </td>
-                          <td className="num py-2.5 text-muted">{d.label}</td>
-                          <td className="num py-2.5 text-right text-ink">{amt(d.quote)}</td>
-                          <td className="num py-2.5 text-right text-ink">{amt(d.token)}</td>
+                          <td className="num py-2.5 text-muted">
+                            <RangePrices v={v} i={i} />
+                          </td>
+                          <td className="num py-2.5 text-right text-ink" {...fact(`vault.range:${i}.quote`, d.quote, v.block)}>
+                            {amt(d.quote)}
+                          </td>
+                          <td className="num py-2.5 text-right text-ink" {...fact(`vault.range:${i}.token`, d.token, v.block)}>
+                            {amt(d.token)}
+                          </td>
                         </tr>
                       );
                     })}
@@ -119,8 +138,12 @@ export default function VaultPage() {
                       <td className="eyebrow pt-3" colSpan={2}>
                         In the vault
                       </td>
-                      <td className="num pt-3 text-right text-ink">{amt(v.principal.quote)}</td>
-                      <td className="num pt-3 text-right text-ink">{amt(v.principal.token)}</td>
+                      <td className="num pt-3 text-right text-ink" {...fact("vault.principal.quote", v.principal.quote, v.block)}>
+                        {amt(v.principal.quote)}
+                      </td>
+                      <td className="num pt-3 text-right text-ink" {...fact("vault.principal.token", v.principal.token, v.block)}>
+                        {amt(v.principal.token)}
+                      </td>
                     </tr>
                   </tbody>
                 </table>
@@ -134,21 +157,26 @@ export default function VaultPage() {
 
           <div className="space-y-6">
             <Panel eyebrow="Ownership and income">
-              <Row label="Issuer principal">{pct((v.shares.principal / Math.max(v.shares.total, 1e-18)) * 1e4)} of shares</Row>
-              <Row label="Outside LPs">{pct((v.shares.outside / Math.max(v.shares.total, 1e-18)) * 1e4)} of shares</Row>
+              <Row label="Issuer principal">
+                <span {...fact("vault.principalFraction", v.shares.principal / Math.max(v.shares.total, 1e-18), v.block)}>{pct((v.shares.principal / Math.max(v.shares.total, 1e-18)) * 1e4)}</span> of shares
+              </Row>
+              <Row label="Outside LPs">
+                <span {...fact("vault.outsideFraction", v.shares.outside / Math.max(v.shares.total, 1e-18), v.block)}>{pct((v.shares.outside / Math.max(v.shares.total, 1e-18)) * 1e4)}</span> of shares
+              </Row>
               <Row label="Curator">
                 <span className="text-muted" {...fact("vault.curator", v.people.curator, v.block)}>
                   {person(v.people.curator, devChain)}
                 </span>
               </Row>
               <Row label="Fee pot">
-                {amt(v.fees.pot.quote)} {q} · {amt(v.fees.pot.token)} {sym}
+                <span {...fact("vault.feePot.quote", v.fees.pot.quote, v.block)}>{amt(v.fees.pot.quote)}</span> {q} · <span {...fact("vault.feePot.token", v.fees.pot.token, v.block)}>{amt(v.fees.pot.token)}</span> {sym}
               </Row>
               <Row label="Curator's fee share">
-                {amt(v.fees.curator.quote)} {q} · {amt(v.fees.curator.token)} {sym}
+                <span {...fact("vault.curatorFees.quote", v.fees.curator.quote, v.block)}>{amt(v.fees.curator.quote)}</span> {q} ·{" "}
+                <span {...fact("vault.curatorFees.token", v.fees.curator.token, v.block)}>{amt(v.fees.curator.token)}</span> {sym}
               </Row>
               <Row label="Restore bounty pool">
-                {amt(v.fees.bountyPool)} {q}
+                <span {...fact("vault.bountyPool", v.fees.bountyPool, v.block)}>{amt(v.fees.bountyPool)}</span> {q}
               </Row>
               <div className="mt-4 flex flex-wrap gap-2 text-[13px]">
                 <Link className="text-accent underline-offset-4 hover:underline" href="/curate">
@@ -168,16 +196,22 @@ export default function VaultPage() {
                 </Link>
               </div>
             </Panel>
-            <TermsCard terms={v.terms} symbol={sym} quote={q} />
+            <TermsCard terms={v.terms} symbol={sym} quote={q} factBlock={v.block} />
             <Panel eyebrow="On-chain" title="Contracts">
               <Row label="Vault">
-                <AddressLink address={v.address} />
+                <span {...fact("vault.address", v.address, v.block)}>
+                  <AddressLink address={v.address} />
+                </span>
               </Row>
               <Row label="Token">
-                <AddressLink address={v.token} />
+                <span {...fact("vault.tokenAddress", v.token, v.block)}>
+                  <AddressLink address={v.token} />
+                </span>
               </Row>
               <Row label="Pool id">
-                <span className="text-muted">{shortAddress(v.poolId)}</span>
+                <span className="text-muted" {...fact("vault.poolId", v.poolId, v.block)}>
+                  {shortAddress(v.poolId)}
+                </span>
               </Row>
               <Row label="Read at block">
                 <span className="text-muted">{v.block.toLocaleString("en-US")}</span>

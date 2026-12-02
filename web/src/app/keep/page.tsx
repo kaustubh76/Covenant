@@ -17,6 +17,7 @@ import { NeedsChain } from "@/components/chain/NeedsChain";
 import { RuleRail } from "@/components/covenant/RuleRail";
 import { ShapeChart, ShapeLegend } from "@/components/covenant/ShapeChart";
 import { Button, PageHeader, Panel, Row, Tag } from "@/components/ui";
+import { fact } from "@/lib/fact";
 import { amt, duration, pct } from "@/lib/format";
 import { describeRange } from "@/lib/ranges";
 import { useBalances } from "@/lib/useBalances";
@@ -184,7 +185,7 @@ export default function KeepPage() {
       <div className="grid gap-6 lg:grid-cols-[1fr_380px]">
         <div className="min-w-0 space-y-6">
           <Panel eyebrow={after ? "After restore" : "Now"} title={after ? "The stranded quote moves back into the band" : "Where the vault's support sits"}>
-            <ShapeChart world={after ?? v} ghost={after ? v : undefined} height={320} />
+            <ShapeChart world={after ?? v} ghost={after ? v : undefined} height={320} factBlock={after ? undefined : v.block} />
             <div className="mt-3">
               <ShapeLegend ghost={after ? "Before" : undefined} />
             </div>
@@ -197,7 +198,9 @@ export default function KeepPage() {
             <div className="flex items-end gap-4">
               <div>
                 <div className="eyebrow">Now</div>
-                <div className={`num text-[32px] leading-none ${lapsed ? "text-breach" : "text-ink"}`}>{pct(s.have)}</div>
+                <div className={`num text-[32px] leading-none ${lapsed ? "text-breach" : "text-ink"}`} {...fact("vault.supportBps", s.have, v.block)}>
+                  {pct(s.have)}
+                </div>
               </div>
               {after && (
                 <>
@@ -210,7 +213,9 @@ export default function KeepPage() {
               )}
               <div className="ml-auto text-right">
                 <div className="eyebrow">Required</div>
-                <div className="num text-[15px] text-muted">{pct(s.need, 0)}</div>
+                <div className="num text-[15px] text-muted" {...fact("vault.supportNeedBps", s.need, v.block)}>
+                  {pct(s.need, 0)}
+                </div>
               </div>
             </div>
 
@@ -218,8 +223,13 @@ export default function KeepPage() {
               {plan?.pre.ok && <Row label="Ranges to move">{plan.indices.map((i) => describeRange(v, i).label).join(", ")}</Row>}
               {/* The exact bounty comes from the restore's pre-flight; until one passes, only its cap is known. A bounty is also
                   capped at a share of the quote the restore moves, so it can be far smaller. */}
-              <Row label={restored ? "Bounty for the caller" : "Bounty, at most"}>{amt(bounty)} ETH</Row>
-              <Row label="Bounty pool">{amt(v.fees.bountyPool)} ETH</Row>
+              {/* the cap is the vault's own (pool and terms); a bounty from a passing pre-flight is a simulation's, not marked */}
+              <Row label={restored ? "Bounty for the caller" : "Bounty, at most"}>
+                <span {...(restored ? {} : fact("vault.bountyCap", bounty, v.block))}>{amt(bounty)}</span> ETH
+              </Row>
+              <Row label="Bounty pool">
+                <span {...fact("vault.bountyPool", v.fees.bountyPool, v.block)}>{amt(v.fees.bountyPool)}</span> ETH
+              </Row>
               <Row label="Your balance">{bal ? `${amt(bal.quote)} ETH` : publicChain && !wallet ? "Connect a wallet" : "…"}</Row>
             </div>
 

@@ -50,6 +50,7 @@ import { RuleRail } from "@/components/covenant/RuleRail";
 import { ShapeChart, ShapeLegend } from "@/components/covenant/ShapeChart";
 import { TermsCard } from "@/components/covenant/TermsCard";
 import { Button, PageHeader, Panel, Row, Slider, Tag } from "@/components/ui";
+import { fact } from "@/lib/fact";
 import { amt, duration, pct, price as priceText } from "@/lib/format";
 import { useChain } from "@/store/chain";
 import { SendButton } from "@/components/controls/SendButton";
@@ -192,6 +193,8 @@ export default function LaunchPage() {
   // from the chain once the auction exists, so nothing below restates them from the app's own defaults.
   const [plan, setPlan] = useState<LaunchPlan | null>(null);
   const [chainBids, setChainBids] = useState<AuctionBid[] | null>(null);
+  // the block the bids were read at, which marks their count (lib/fact.ts)
+  const [bidsBlock, setBidsBlock] = useState<bigint | null>(null);
   const [maxWindow, setMaxWindow] = useState<number | undefined>(undefined);
   useEffect(() => {
     if (!ctx || !launch || plan) return;
@@ -209,8 +212,14 @@ export default function LaunchPage() {
   useEffect(() => {
     if (!ctx || !launch || (!auctionLive && chainBids)) return;
     let live = true;
-    allBids(ctx, launch)
-      .then((b) => live && setChainBids(b))
+    ctx.pub
+      .getBlockNumber()
+      .then(async (block) => {
+        const b = await allBids(ctx, launch, block);
+        if (!live) return;
+        setChainBids(b);
+        setBidsBlock(block);
+      })
       .catch(() => undefined);
     return () => {
       live = false;
@@ -247,6 +256,7 @@ export default function LaunchPage() {
     setCreating(s?.creating ?? null);
     setPlan(null);
     setChainBids(null);
+    setBidsBlock(null);
     setLaunch(s?.launch ?? null);
     setCheck(s?.check ?? null);
     setResult(s?.result ?? null);
@@ -448,6 +458,7 @@ export default function LaunchPage() {
     setBids(isPublic ? [] : draftBids(floorEth, scale));
     setPlan(null);
     setChainBids(null);
+    setBidsBlock(null);
     setPhase("terms");
   };
   const raisedNothing = phase === "closed" && result !== null && result.raised === 0;
@@ -576,14 +587,31 @@ export default function LaunchPage() {
           <div className="grid gap-6 lg:grid-cols-[1fr_420px]">
             <div className="space-y-6">
               <Panel
-                eyebrow={`${plan ? `${amt(tokens(plan.totalSupply))} tokens · floor ${priceText(q96ToNumber(plan.floorPrice))} ETH` : "Reading the auction…"} · auction ${shortAddress(launch.auction)}`}
+                eyebrow={
+                  <>
+                    {plan ? (
+                      <>
+                        <span {...fact("auction.totalSupply", plan.totalSupply, plan.block)}>{amt(tokens(plan.totalSupply))}</span> tokens · floor{" "}
+                        <span {...fact("auction.floorPrice", plan.floorPrice, plan.block)}>{priceText(q96ToNumber(plan.floorPrice))}</span> ETH
+                      </>
+                    ) : (
+                      "Reading the auction…"
+                    )}{" "}
+                    · auction {shortAddress(launch.auction)}
+                  </>
+                }
                 title="Bids by maximum price"
               >
                 <DemandCurve bids={curveBids} result={result ? { clearingPrice: result.clearing, floorPrice: floorShown } : null} />
                 <p className="mt-2 text-xs text-faint">
-                  {chainBids
-                    ? `${chainBids.length} bid${chainBids.length === 1 ? "" : "s"} in the auction, read from it${draftCurve.length ? "; dashed: drafts not placed yet" : ""}.`
-                    : "Reading the auction's bids…"}
+                  {chainBids ? (
+                    <>
+                      <span {...(bidsBlock === null ? {} : fact("auction.bidCount", chainBids.length, bidsBlock))}>{chainBids.length}</span> bid{chainBids.length === 1 ? "" : "s"} in the auction, read
+                      from it{draftCurve.length ? "; dashed: drafts not placed yet" : ""}.
+                    </>
+                  ) : (
+                    "Reading the auction's bids…"
+                  )}
                 </p>
               </Panel>
               {check && (
@@ -685,9 +713,19 @@ export default function LaunchPage() {
                 </div>
               )}
               <p className="mt-3 text-xs leading-relaxed text-faint">
-                Prices snap to the auction&apos;s grid{gridOf ? ` of 1/${gridOf} of the floor` : ""} and must be above the {priceText(floorShown)} ETH floor. Bids go in lowest
-                price first, so a higher bid can&apos;t price out a lower one. Bid for less than the {plan ? amt(tokens(plan.totalSupply)) : "auction's"} tokens and the treasury
-                sweeps what is left.
+                Prices snap to the auction&apos;s grid
+                {gridOf ? (
+                  <>
+                    {" "}
+                    of 1/<span {...(plan ? fact("auction.gridOf", gridOf, plan.block) : {})}>{gridOf}</span> of the floor
+                  </>
+                ) : (
+                  ""
+                )}{" "}
+                and must be above the <span {...(plan ? fact("auction.floorPrice", plan.floorPrice, plan.block) : {})}>{priceText(floorShown)}</span> ETH floor. Bids go in lowest
+                price first, so a higher bid can&apos;t price out a lower one. Bid for less than the{" "}
+                {plan ? <span {...fact("auction.totalSupply", plan.totalSupply, plan.block)}>{amt(tokens(plan.totalSupply))}</span> : "auction's"} tokens and the treasury sweeps
+                what is left.
               </p>
               {phase === "bidding" && (draftIssues.blocking || draftIssues.warning) && (
                 <p className={clsx("mt-2 text-xs", draftIssues.blocking ? "text-breach" : "text-warn")}>{draftIssues.blocking ?? draftIssues.warning}</p>
@@ -696,17 +734,41 @@ export default function LaunchPage() {
                 <div className="mt-5">
                   <Row label="Clearing price">{priceText(result.clearing)} ETH</Row>
                   <Row label="Raised">{amt(result.raised)} ETH</Row>
-                  <Row label={plan ? `To the pool (${pct(plan.lpShare * 10_000)} of the raise, as registered)` : "To the pool"}>
-                    {plan ? `${amt(result.raised * plan.lpShare)} ETH + up to ${amt(tokens(plan.reservedForLp))} tokens` : "Reading the launch's parameters…"}
+                  <Row
+                    label={
+                      plan ? (
+                        <>
+                          To the pool (<span {...fact("launch.lpShare", plan.lpShare, plan.block)}>{pct(plan.lpShare * 10_000)}</span> of the raise, as registered)
+                        </>
+                      ) : (
+                        "To the pool"
+                      )
+                    }
+                  >
+                    {plan ? (
+                      <>
+                        {amt(result.raised * plan.lpShare)} ETH + up to <span {...fact("launch.reservedForLp", plan.reservedForLp, plan.block)}>{amt(tokens(plan.reservedForLp))}</span> tokens
+                      </>
+                    ) : (
+                      "Reading the launch's parameters…"
+                    )}
                   </Row>
                   <Row label="Outbid demand left on-chain">{amt(result.outbid)} ETH</Row>
                   {sale && (
                     <>
                       <Row label="Sold">
-                        {amt(tokens(sale.sold))} of {plan ? amt(tokens(plan.totalSupply)) : "…"} tokens
+                        <span {...fact("auction.totalCleared", sale.sold, sale.block)}>{amt(tokens(sale.sold))}</span> of{" "}
+                        {plan ? <span {...fact("auction.totalSupply", plan.totalSupply, plan.block)}>{amt(tokens(plan.totalSupply))}</span> : "…"} tokens
                       </Row>
                       <Row label="Unsold">
-                        {sale.unsold <= SWEEP_DUST ? "none: sold out" : `${amt(tokens(sale.unsold))}${sale.swept ? `, swept to ${sweepTo}` : ""}`}
+                        {sale.unsold <= SWEEP_DUST ? (
+                          "none: sold out"
+                        ) : (
+                          <>
+                            <span {...fact("auction.remainingSupply", sale.unsold, sale.block)}>{amt(tokens(sale.unsold))}</span>
+                            {sale.swept ? `, swept to ${sweepTo}` : ""}
+                          </>
+                        )}
                       </Row>
                     </>
                   )}
@@ -799,9 +861,13 @@ export default function LaunchPage() {
             <Panel
               eyebrow={phase === "seeded" ? "After the seed" : "As migrated"}
               title={phase === "seeded" ? "Support sits where outbid buyers said they would buy" : "Full-range liquidity: spread thin across every price"}
-              action={<Tag tone={ours.support.have >= ours.support.need ? "pass" : "breach"}>Support {pct(ours.support.have)}</Tag>}
+              action={
+                <Tag tone={ours.support.have >= ours.support.need ? "pass" : "breach"}>
+                  Support <span {...fact("vault.supportBps", ours.support.have, ours.block)}>{pct(ours.support.have)}</span>
+                </Tag>
+              }
             >
-              <ShapeChart world={ours} height={320} />
+              <ShapeChart world={ours} height={320} factBlock={ours.block} />
               <div className="mt-3 flex flex-wrap items-center justify-between gap-4">
                 <ShapeLegend />
                 {phase === "seeded" ? (
@@ -822,7 +888,8 @@ export default function LaunchPage() {
             </Panel>
             <RuleRail world={ours} />
             <p className="text-xs text-faint">
-              Price now: {priceText(priceAt(ours.spot))} ETH, at block {ours.block.toLocaleString("en-US")}. The launch cleared at the price above. The vault is now the app&apos;s
+              Price now: <span {...fact("vault.spotPrice", priceAt(ours.spot), ours.block)}>{priceText(priceAt(ours.spot))}</span> ETH, at block{" "}
+              {ours.block.toLocaleString("en-US")}. The launch cleared at the price above. The vault is now the app&apos;s
               current vault: every other page shows it.
             </p>
           </div>

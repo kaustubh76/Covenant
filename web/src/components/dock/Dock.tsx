@@ -23,6 +23,7 @@ import { priceAt, ticksToPct } from "@/chain/price";
 import { advance } from "@/chain/time";
 import { must, send } from "@/chain/tx";
 import { Button } from "@/components/ui";
+import { fact } from "@/lib/fact";
 import { duration, price } from "@/lib/format";
 import { ROLES, type Role, actorFor, useChain } from "@/store/chain";
 import { useRelay } from "@/lib/useRelay";
@@ -124,11 +125,13 @@ export function Dock() {
   const readout = (
     // as tall as a rail of buttons, so every group's name lines up
     <div className="flex h-[32px] items-center gap-2 whitespace-nowrap">
-      <span className="num text-[13px] text-ink" title={`block ${view.block}`}>
+      {/* marked with the on-chain values they are worked out from, for `npm run audit:ui` (lib/fact.ts): the age moves with
+          the clock, the adoption time it counts from does not */}
+      <span className="num text-[13px] text-ink" title={`block ${view.block}`} {...fact("vault.adoptedAt", view.lock.adoptedAt, view.block)}>
         T+{duration(Math.max(0, view.time - view.lock.adoptedAt))}
       </span>
       <span className="num text-[13px] text-muted">
-        {price(priceAt(view.spot))} {view.quoteSymbol}
+        <span {...fact("vault.spotPrice", priceAt(view.spot), view.block)}>{price(priceAt(view.spot))}</span> {view.quoteSymbol}
       </span>
     </div>
   );

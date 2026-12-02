@@ -440,10 +440,11 @@ export interface AuctionBid extends PlacedBid {
  * Every bid in the auction, read from the auction itself (`nextBidId`, then `bids(i)`): everyone's, not only this
  * browser's. What a chart of the auction's demand is drawn from once the auction exists.
  */
-export async function allBids(ctx: ChainCtx, launch: Pick<Launch, "auction">): Promise<AuctionBid[]> {
-  const next = await ctx.pub.readContract({ address: launch.auction, abi: ccaAbi, functionName: "nextBidId" });
+export async function allBids(ctx: ChainCtx, launch: Pick<Launch, "auction">, blockNumber?: bigint): Promise<AuctionBid[]> {
+  const at = blockNumber === undefined ? {} : { blockNumber };
+  const next = await ctx.pub.readContract({ address: launch.auction, abi: ccaAbi, functionName: "nextBidId", ...at });
   const all = await Promise.all(
-    Array.from({ length: Number(next) }, (_, i) => ctx.pub.readContract({ address: launch.auction, abi: ccaAbi, functionName: "bids", args: [BigInt(i)] })),
+    Array.from({ length: Number(next) }, (_, i) => ctx.pub.readContract({ address: launch.auction, abi: ccaAbi, functionName: "bids", args: [BigInt(i)], ...at })),
   );
   return all.map((b, id) => ({ id, owner: b.owner, maxPrice: b.maxPrice, amount: b.amountQ96 >> 96n }));
 }
@@ -461,6 +462,8 @@ export interface LaunchPlan {
   lpShare: number;
   /** The first block the migration may run at. */
   migrationBlock: bigint;
+  /** The block all of the above was read at: what a page shows from it is marked with it (lib/fact.ts). */
+  block: bigint;
 }
 
 /** Rates in an LBP allocation schedule are in millionths of a tenth of a percent: 1e7 is the whole raise. */
@@ -471,11 +474,13 @@ const MPS = 1e7;
  * strategy registered for it (`initializers(auction)`), so a page never restates them from the app's defaults.
  */
 export async function readLaunchPlan(ctx: ChainCtx, launch: Pick<Launch, "auction">): Promise<LaunchPlan> {
+  const block = await ctx.pub.getBlockNumber();
+  const at = { blockNumber: block } as const;
   const [totalSupply, floorPrice, priceStep, mp] = await Promise.all([
-    ctx.pub.readContract({ address: launch.auction, abi: ccaAbi, functionName: "totalSupply" }),
-    ctx.pub.readContract({ address: launch.auction, abi: ccaAbi, functionName: "floorPrice" }),
-    ctx.pub.readContract({ address: launch.auction, abi: ccaAbi, functionName: "tickSpacing" }),
-    ctx.pub.readContract({ address: ctx.net.manifest.lbpStrategy, abi: lbpStrategyAbi, functionName: "initializers", args: [launch.auction] }),
+    ctx.pub.readContract({ address: launch.auction, abi: ccaAbi, functionName: "totalSupply", ...at }),
+    ctx.pub.readContract({ address: launch.auction, abi: ccaAbi, functionName: "floorPrice", ...at }),
+    ctx.pub.readContract({ address: launch.auction, abi: ccaAbi, functionName: "tickSpacing", ...at }),
+    ctx.pub.readContract({ address: ctx.net.manifest.lbpStrategy, abi: lbpStrategyAbi, functionName: "initializers", args: [launch.auction], ...at }),
   ]);
   const [schedule] = decodeAbiParameters(ALLOCATION_SCHEDULE, mp.lpAllocationSchedule);
   // The schedule's first step applies from the first wei raised; Covenant's launches register exactly one.
@@ -487,6 +492,7 @@ export async function readLaunchPlan(ctx: ChainCtx, launch: Pick<Launch, "auctio
     reservedForLp: BigInt(mp.reservedTokenAmountForLP),
     lpShare: Number(rate) / MPS,
     migrationBlock: BigInt(mp.migrationBlock),
+    block,
   };
 }
 
@@ -518,13 +524,16 @@ export interface Sale {
   swept: boolean;
   /** The only address the auction lets sweep: the launch's treasury. */
   recipient: Address;
+  /** The block it was read at (lib/fact.ts). */
+  block: bigint;
 }
 
 /** Below this an auction counts as sold out: a full sale can leave a few wei to rounding. */
 export const SWEEP_DUST = 10n ** 12n;
 
 export async function readSale(ctx: ChainCtx, launch: Pick<Launch, "auction" | "endBlock">): Promise<Sale> {
-  const at = { address: launch.auction, abi: ccaAbi } as const;
+  const block = await ctx.pub.getBlockNumber();
+  const at = { address: launch.auction, abi: ccaAbi, blockNumber: block } as const;
   const [last, sold, unsold, sweptAt, recipient] = await Promise.all([
     ctx.pub.readContract({ ...at, functionName: "lastCheckpointedBlock" }),
     ctx.pub.readContract({ ...at, functionName: "totalCleared" }),
@@ -532,7 +541,7 @@ export async function readSale(ctx: ChainCtx, launch: Pick<Launch, "auction" | "
     ctx.pub.readContract({ ...at, functionName: "sweepUnsoldTokensBlock" }),
     ctx.pub.readContract({ ...at, functionName: "tokensRecipient" }),
   ]);
-  return { closed: last === launch.endBlock, sold, unsold, swept: sweptAt !== 0n, recipient };
+  return { closed: last === launch.endBlock, sold, unsold, swept: sweptAt !== 0n, recipient, block };
 }
 
 /**

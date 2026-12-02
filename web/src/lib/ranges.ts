@@ -12,6 +12,10 @@ export function describeRange(v: VaultView, i: number) {
     kind: r.kind,
     quote: r.quote,
     token: r.token,
+    full,
+    /** The range's bounds as prices (quote per token). */
+    lower: priceAt(r.priceLower),
+    upper: priceAt(r.priceUpper),
     label: full ? "All prices" : `${axisPrice(priceAt(r.priceLower))} – ${axisPrice(priceAt(r.priceUpper))}`,
   };
 }

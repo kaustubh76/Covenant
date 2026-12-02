@@ -18,8 +18,10 @@ import { type VaultView, readVaultView } from "@/chain/view";
 import { NeedsChain } from "@/components/chain/NeedsChain";
 import { type ShapeSource, ShapeChart, ShapeLegend, chartDomain } from "@/components/covenant/ShapeChart";
 import { OnRecord } from "@/components/covenant/OnRecord";
+import { RangePrices } from "@/components/covenant/RangePrices";
 import { ReshapeVerdict } from "@/components/covenant/Verdict";
 import { Button, PageHeader, Panel, Tag } from "@/components/ui";
+import { fact } from "@/lib/fact";
 import { amt, axisPrice, duration, pct } from "@/lib/format";
 import { layoutKey } from "@/lib/layout";
 import { describeRange } from "@/lib/ranges";
@@ -420,17 +422,19 @@ export default function CuratePage() {
                         <input type="checkbox" checked={on} onChange={() => toggleRm(i)} className="h-4 w-4 accent-[var(--ink)]" />
                         <span className="min-w-0 flex-1">
                           <span className="block text-sm text-ink">{r.kind}</span>
-                          <span className="num block text-xs text-faint">{r.label}</span>
+                          <span className="num block text-xs text-faint">
+                            <RangePrices v={v} i={i} />
+                          </span>
                         </span>
                         <span className="num text-right text-[13px] text-muted">
                           {r.quote > 1e-9 && (
                             <span className="block">
-                              {amt(r.quote)} {v.quoteSymbol}
+                              <span {...fact(`vault.range:${i}.quote`, r.quote, v.block)}>{amt(r.quote)}</span> {v.quoteSymbol}
                             </span>
                           )}
                           {r.token > 1e-9 && (
                             <span className="block">
-                              {amt(r.token)} {sym}
+                              <span {...fact(`vault.range:${i}.token`, r.token, v.block)}>{amt(r.token)}</span> {sym}
                             </span>
                           )}
                         </span>

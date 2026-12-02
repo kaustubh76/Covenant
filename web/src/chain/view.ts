@@ -77,7 +77,7 @@ export interface VaultView {
   fees: { pot: Holding; bountyPool: number; curator: Holding; principalOwed: Holding; owed: Partial<Record<Actor, Holding>> };
   people: { issuer: Address; pendingIssuer: Address | null; curator: Address; pendingCurator: Address | null; curatorReadyAt: number; treasury: Address };
   /** Exact integers, for transaction arguments. */
-  raw: { totalShares: bigint; principalShares: bigint; principalWithdrawable: bigint; sharesOf: Partial<Record<Actor, bigint>> };
+  raw: { totalShares: bigint; principalShares: bigint; principalWithdrawable: bigint; paceAvailable: bigint; sharesOf: Partial<Record<Actor, bigint>> };
   /** Reads beyond the lens snapshot, kept so a simulated snapshot can be turned into a view (see viewFromSnapshot). */
   extras: Extras;
 }
@@ -360,6 +360,7 @@ function buildView(s: LensState, x: Extras): VaultView {
       totalShares: s.totalShares,
       principalShares: s.principalShares,
       principalWithdrawable: s.principalWithdrawable,
+      paceAvailable: s.paceAvailable,
       sharesOf: Object.fromEntries(x.holders.map((h) => [h.actor, h.shares])),
     },
     extras: x,

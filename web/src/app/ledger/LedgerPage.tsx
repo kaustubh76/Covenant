@@ -10,6 +10,7 @@ import type { CoverageRow, Ledger, LedgerTx } from "@/chain/ledger";
 import type { Network } from "@/chain/network";
 import { PageHeader, Panel, Stat, Tag } from "@/components/ui";
 import { day } from "@/components/landing/Live";
+import { fact } from "@/lib/fact";
 import { SENT_KEPT, type SentTx, readSent } from "@/lib/sentTxs";
 
 const BASE_SEPOLIA = 84532;
@@ -80,6 +81,8 @@ export function LedgerPage({ ledger, attacks, backend }: { ledger: Ledger | null
   const onChain = attacks.filter((a) => ledger.attacks[a.id]?.length).length;
   const refusals = ledger.txs.filter((t) => t.status === "reverted").length;
   const symbolOf = (vault?: string) => (vault ? ledger.vaults.find((v) => v.vault.toLowerCase() === vault.toLowerCase())?.symbol : undefined);
+  // The record's figures, marked for `npm run audit:ui` (lib/fact.ts) at the block the record was read at: dated, not live.
+  const rec = (key: string, raw: number) => fact(key, raw, ledger.generatedAtBlock);
   return (
     <>
       <PageHeader
@@ -91,22 +94,42 @@ export function LedgerPage({ ledger, attacks, backend }: { ledger: Ledger | null
             <Link href="/attacks" className="text-ink underline-offset-2 hover:underline">
               attack lab
             </Link>
-            , with the {ledger.network} transactions that called it: settled, or refused by the deployed contracts. {nf.format(ledger.txs.length)} transactions from the project&apos;s own keys and the backend&apos;s relayer, on
-            record as of {day(ledger.generatedAt)}, block {nf.format(ledger.generatedAtBlock)}: each read back from the chain then. Nothing here is simulated; the live list below shows what happened since.
+            , with the {ledger.network} transactions that called it: settled, or refused by the deployed contracts. <span {...rec("record.txCount", ledger.txs.length)}>{nf.format(ledger.txs.length)}</span>{" "}
+            transactions from the project&apos;s own keys and the backend&apos;s relayer, on record as of {day(ledger.generatedAt)}, block{" "}
+            <span {...rec("record.block", ledger.generatedAtBlock)}>{nf.format(ledger.generatedAtBlock)}</span>: each read back from the chain then. Nothing here is simulated; the live list below
+            shows what happened since.
           </>
         }
         aside={
           <div className="grid grid-cols-3 gap-6 md:min-w-[360px]">
-            <Stat label="Functions" value={`${covered}/${ledger.coverage.length}`} sub="settled for real" tone={covered === ledger.coverage.length ? "pass" : undefined} />
-            <Stat label="Attacks" value={`${onChain}/${attacks.length}`} sub="played on chain" tone={onChain === attacks.length ? "pass" : undefined} />
-            <Stat label="Refusals" value={refusals} sub="mined, decoded" />
+            <Stat
+              label="Functions"
+              value={
+                <>
+                  <span {...rec("record.functionsSettled", covered)}>{covered}</span>/<span {...rec("record.functions", ledger.coverage.length)}>{ledger.coverage.length}</span>
+                </>
+              }
+              sub="settled for real"
+              tone={covered === ledger.coverage.length ? "pass" : undefined}
+            />
+            <Stat
+              label="Attacks"
+              value={
+                <>
+                  <span {...rec("record.attacksOnChain", onChain)}>{onChain}</span>/<span {...rec("record.attacks", attacks.length)}>{attacks.length}</span>
+                </>
+              }
+              sub="played on chain"
+              tone={onChain === attacks.length ? "pass" : undefined}
+            />
+            <Stat label="Refusals" value={<span {...rec("record.refusals", refusals)}>{refusals}</span>} sub="mined, decoded" />
           </div>
         }
       />
 
       <div className="grid gap-6">
         <Panel eyebrow="Every function" title="Called for real, and what the chain said" flush>
-          <FunctionTable rows={ledger.coverage} explorer={ledger.explorer} symbolOf={symbolOf} />
+          <FunctionTable rows={ledger.coverage} explorer={ledger.explorer} symbolOf={symbolOf} block={ledger.generatedAtBlock} />
         </Panel>
 
         <Panel eyebrow="The attack lab" title="Each attack, played on chain" flush>
@@ -178,7 +201,8 @@ export function LedgerPage({ ledger, attacks, backend }: { ledger: Ledger | null
 
 const stepLabel = (ledger: Ledger, hash: string) => ledger.txs.find((t) => t.hash === hash)?.title;
 
-function FunctionTable({ rows, explorer, symbolOf }: { rows: CoverageRow[]; explorer: string; symbolOf: (vault?: string) => string | undefined }) {
+/** `block`: the block the record was read at, which marks its counts (lib/fact.ts). */
+function FunctionTable({ rows, explorer, symbolOf, block }: { rows: CoverageRow[]; explorer: string; symbolOf: (vault?: string) => string | undefined; block: number }) {
   return (
     <ul className="divide-y divide-line">
       {rows.map((r) => {
@@ -199,7 +223,9 @@ function FunctionTable({ rows, explorer, symbolOf }: { rows: CoverageRow[]; expl
                 <div className="flex min-w-0 items-start gap-2">
                   <Mark ok />
                   <span className="min-w-0">
-                    <span className="text-ink">Settled {r.settled.length > 1 ? `${r.settled.length} times` : "once"}</span>
+                    <span className="text-ink" {...fact(`record.settled:${r.contract}.${r.fn}`, r.settled.length, block)}>
+                      Settled {r.settled.length > 1 ? `${r.settled.length} times` : "once"}
+                    </span>
                     <span className="block truncate text-faint">
                       {r.settled.slice(-2).map((x, i) => (
                         <span key={x.hash}>
@@ -220,7 +246,9 @@ function FunctionTable({ rows, explorer, symbolOf }: { rows: CoverageRow[]; expl
                 <div className="flex min-w-0 items-start gap-2">
                   <Mark ok={false} />
                   <span className="min-w-0">
-                    <span className="text-ink">Refused {r.refused.length > 1 ? `${r.refused.length} times` : "once"}</span>
+                    <span className="text-ink" {...fact(`record.refused:${r.contract}.${r.fn}`, r.refused.length, block)}>
+                      Refused {r.refused.length > 1 ? `${r.refused.length} times` : "once"}
+                    </span>
                     <span className="block truncate text-faint">
                       {errors.slice(0, 3).map((x, i) => (
                         <span key={x.hash}>
@@ -328,9 +356,14 @@ function LiveFeed({ backend, explorer }: { backend: string | null; explorer: str
             {feed.txs.map((t) => (
               <li key={t.hash} className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 px-5 py-2 text-[12.5px] md:grid-cols-[100px_170px_minmax(0,1fr)_auto]">
                 <span className="hidden text-faint md:block">{ago(t.time)}</span>
-                <span className="hidden truncate text-muted md:block">{t.relayed ? "Covenant's relayer" : shortAddress(t.from as Hex)}</span>
+                {/* the backend's word for each, marked for `npm run audit:ui`: checked against the transaction and its receipt */}
+                <span className="hidden truncate text-muted md:block" {...fact(`tx.from:${t.hash}`, t.from)}>
+                  {t.relayed ? "Covenant's relayer" : shortAddress(t.from as Hex)}
+                </span>
                 <span className="flex min-w-0 items-start gap-2">
-                  <Mark ok={t.status === "success"} pending={t.status === "pending"} />
+                  <span className="contents" {...fact(`tx.status:${t.hash}`, t.status)}>
+                    <Mark ok={t.status === "success"} pending={t.status === "pending"} />
+                  </span>
                   <span className="min-w-0 truncate">
                     <span className="num text-ink">{t.method ?? "transfer"}</span>
                     {t.symbol && <span className="text-faint"> · {t.symbol}</span>}
