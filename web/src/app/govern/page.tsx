@@ -36,6 +36,8 @@ export default function GovernPage() {
   // What the visitor typed: a curator to propose, and how much to put in the bounty pool. Empty means the default.
   const [target, setTarget] = useState("");
   const [bountyIn, setBountyIn] = useState("");
+  // Who a public chain's issuer hands the role to: any address, which then accepts it itself.
+  const [issuerTo, setIssuerTo] = useState("");
   const ctx = useChain((s) => s.ctx);
   const seen = useChain((s) => s.seen);
   // A curator keeps what it booked in office after it is replaced (claimCuratorFees pays the caller its own balance).
@@ -115,6 +117,7 @@ export default function GovernPage() {
   // The curator's claim pays its sender: it goes as the address it names, or as the dev account that is that address.
   const curatorParty: Party = publicChain ? v.people.curator : (whoIs(v.people.curator, true) ?? v.people.curator);
   const pendingIssuerParty: Party = publicChain ? (v.people.pendingIssuer ?? v.people.issuer) : (whoIs(v.people.pendingIssuer, true) ?? "holder");
+  const { address: issuerTarget, bad: issuerTargetBad } = parseAddress(issuerTo);
 
   const paid = (r: readonly [bigint, bigint]) => {
     const [q, t] = v.quoteIs0 ? r : [r[1], r[0]];
@@ -321,11 +324,24 @@ export default function GovernPage() {
         <Row label="Pending">
           <span {...fact("vault.pendingIssuer", v.people.pendingIssuer ?? "", v.block)}>{who(v.people.pendingIssuer)}</span>
         </Row>
+        {/* A public chain has no holder account to hand it to: the issuer names any address, which accepts it itself. */}
+        {publicChain && <AddressInput className="mt-4" label="Issuer to transfer to" value={issuerTo} onChange={setIssuerTo} placeholder="Any 0x… address" />}
         <div className="mt-4 flex flex-wrap gap-3">
           {!publicChain && (
             <Button disabled={!!busy} onClick={() => call("Start an issuer transfer", "transferIssuer", [useChain.getState().ctx!.address("holder")], () => "The holder account can now accept the issuer role")}>
               Transfer to the holder account
             </Button>
+          )}
+          {publicChain && (
+            <SendButton
+              verb="transfer"
+              disabled={!!busy || !issuerTarget || issuerTargetBad || !!issuerOnly}
+              onClick={() =>
+                issuerTarget && call("Start an issuer transfer", "transferIssuer", [issuerTarget], () => `${who(issuerTarget)} can now accept the issuer role`, issuerParty)
+              }
+            >
+              {issuerOnly ? `${issuerOnly} transfer` : issuerTarget ? `Transfer the issuer role to ${shortAddress(issuerTarget)}` : "Transfer the issuer role"}
+            </SendButton>
           )}
           <SendButton
             verb="accept"

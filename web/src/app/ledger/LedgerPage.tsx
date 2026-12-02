@@ -10,7 +10,7 @@ import type { CoverageRow, Ledger, LedgerTx } from "@/chain/ledger";
 import type { Network } from "@/chain/network";
 import { PageHeader, Panel, Stat, Tag } from "@/components/ui";
 import { day } from "@/components/landing/Live";
-import { type SentTx, readSent } from "@/lib/sentTxs";
+import { SENT_KEPT, type SentTx, readSent } from "@/lib/sentTxs";
 
 const BASE_SEPOLIA = 84532;
 const nf = new Intl.NumberFormat("en-US");
@@ -375,7 +375,9 @@ function Yours({ explorer }: { explorer: string }) {
       window.removeEventListener("storage", onStorage);
     };
   }, []);
-  const rows = useMemo(() => list.slice(0, 20), [list]);
+  // Every one kept: an action's steps are each a line (an approval, a launch's token and bids), so one launch alone is
+  // twenty of them, and a shorter list would hide this browser's own transactions without saying so.
+  const rows = useMemo(() => list.slice(0, SENT_KEPT), [list]);
   // Each one's outcome, read again from its receipt: what this browser saw when it sent it may have been "not mined yet".
   const [onChain, setOnChain] = useState<Record<string, "success" | "reverted" | "pending">>({});
   // asked again while any is still not mined
@@ -431,6 +433,7 @@ function Yours({ explorer }: { explorer: string }) {
           </li>
         ))}
       </ul>
+      {list.length >= SENT_KEPT && <p className="border-t border-line px-5 py-2 text-xs text-faint">This browser keeps its latest {SENT_KEPT} sends; older ones are on the explorer.</p>}
     </Panel>
   );
 }

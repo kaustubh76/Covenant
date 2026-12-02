@@ -35,9 +35,10 @@ import type { Actor } from "./accounts";
 import type { PlacedBid } from "./bids";
 import type { ChainCtx } from "./client";
 import { decodeRevert } from "./errors";
+import type { LaunchRecord } from "./network";
 import type { Terms } from "./terms";
 import { latest, reach } from "./time";
-import { type Party, devTxFields, must, receiptFor, send, sendRetrying, untilVisible } from "./tx";
+import { type Party, devTxFields, must, noteSent, receiptFor, send, sendRetrying, untilVisible } from "./tx";
 
 export const Q96 = 2n ** 96n;
 /** CCA prices are quote per token, Q96. The suite's auctions floor at 1.0 and step in 1/64ths. */
@@ -135,6 +136,14 @@ export function defaultLaunchSpec(terms: Terms, overrides: Partial<LaunchSpec> =
  */
 export const WALLET_AUCTION_BLOCKS = 1000;
 export const WALLET_START_DELAY = 50;
+
+/**
+ * What a public chain's browser keeps for a launch it adopted from the Launch page (store/chain.ts `rememberLaunch`).
+ * The registration landed `startDelay + 1` blocks before the auction opened, which is where the vault's feed begins.
+ */
+export function launchRecordOf(l: Pick<Launch, "vault" | "token" | "symbol" | "auction" | "startBlock">, startDelay = WALLET_START_DELAY): LaunchRecord {
+  return { vault: l.vault, token: l.token, symbol: l.symbol, auction: l.auction, createdAtBlock: Math.max(0, Number(l.startBlock) - startDelay - 1), adopted: true };
+}
 
 /**
  * The suite's launch sized for a public testnet: every price divided by 2^shift, a fixed-supply token, 128 blocks of
@@ -261,6 +270,7 @@ export async function deployLaunchToken(ctx: ChainCtx, spec: LaunchSpec): Promis
       ? await issuer.deployContract({ abi: launchTokenAbi, bytecode: launchTokenBytecode, args: [spec.name, spec.symbol, total, ctx.address(spec.issuer)], ...devTxFields(ctx) })
       : await issuer.deployContract({ abi: testTokenAbi, bytecode: testTokenBytecode, args: [spec.name, spec.symbol, 18], ...devTxFields(ctx) });
   const receipt = await receiptFor(ctx, hash);
+  noteSent(ctx, { hash, functionName: "deploy", ok: receipt.status === "success" });
   const token = receipt.contractAddress;
   if (receipt.status !== "success" || !token) throw new Error("token deployment failed");
   if (spec.token === "test") {

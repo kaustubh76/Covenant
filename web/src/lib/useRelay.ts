@@ -59,7 +59,9 @@ async function poll(backend: string, delay: number, tries: number) {
 
 export function useRelay() {
   const net = useChain((s) => s.net);
-  const vault = useChain((s) => s.view?.address);
+  // The vault on screen, or the one chosen while its numbers still load: a request names it either way (a drip sends its
+  // token), rather than leave the relayer to pick its default vault.
+  const vault = useChain((s) => s.view?.address ?? s.vault ?? undefined);
   // The relayer's own address, set whenever the hosted copy has a backend, whether or not reads go through its cache.
   const backend = net?.key === "base-sepolia" ? (net.relay ?? net.backend) : undefined;
   const [, rerender] = useState(0);
@@ -75,7 +77,7 @@ export function useRelay() {
   const send = (action: RelayAction, title: string, body: { to?: `0x${string}`; indices?: number[] } = {}): Promise<boolean> =>
     useChain.getState().run(title, async (_ctx, rec) => {
       if (!backend) return false;
-      const r = await relay(backend, action, { vault: useChain.getState().view?.address, ...body });
+      const r = await relay(backend, action, { vault: useChain.getState().view?.address ?? useChain.getState().vault ?? undefined, ...body });
       let beat: BeatInput;
       if (r.ok) {
         // A trade's approval, or the drip's ETH before its tokens: each earlier transaction gets its own line and link.

@@ -6,7 +6,7 @@ import type { ChainCtx } from "@/chain/client";
 import { FakeAnvil } from "@/chain/fakeanvil.testkit";
 import type { Send } from "@/chain/snapguard";
 import { revertTo, setSnapshotSender, snapshot } from "@/chain/time";
-import { canSendAs, feed, isHostedCopy, offeredDevNetwork, restoreSavePoints, useChain } from "./chain";
+import { canSendAs, feed, isHostedCopy, offeredDevNetwork, rememberLaunches, restoreSavePoints, useChain } from "./chain";
 
 const list = (...n: [NetworkKey, "ready" | "offline"][]) => ({ networks: n.map(([key, state]) => ({ key, name: key, state })) });
 
@@ -212,5 +212,45 @@ describe("save points: kept across a reload, per chain, and never sent when gone
     expect(stored()).toBeNull();
     expect(useChain.getState().savePoints).toEqual([]);
     expect(useChain.getState().net?.runtime?.baselineSnapshot).toBe("0x9");
+  });
+});
+
+describe("launches a browser remembers on a public chain", () => {
+  const KEY = "covenant.launches.base-sepolia";
+  let store: Map<string, string>;
+  const cvnt = { vault: "0x00000000000000000000000000000000000000c1", token: "0x00000000000000000000000000000000000000d1", symbol: "CVNT", auction: "0x00000000000000000000000000000000000000e1", createdAtBlock: 10, adopted: true } as const;
+  const net = { key: "base-sepolia", name: "Base Sepolia", chainId: 84532, caps: { devChain: false }, runtime: { launches: [cvnt] } } as unknown as Network;
+  const mine = { vault: "0x00000000000000000000000000000000000000a1", token: "0x00000000000000000000000000000000000000b2", symbol: "AUDT", auction: "0x00000000000000000000000000000000000000c3", createdAtBlock: 500, adopted: true } as const;
+  const kept = () => (JSON.parse(store.get(KEY) ?? "[]") as { vault: string }[]).map((l) => l.vault);
+
+  beforeEach(() => {
+    store = new Map();
+    vi.stubGlobal("localStorage", { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k) });
+    useChain.setState({ net, netKey: "base-sepolia", launches: [cvnt] });
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("keeps a launch the Launch page adopted at once, and lists it, without waiting for a scan to see it", () => {
+    useChain.getState().rememberLaunch(mine);
+    expect(kept()).toEqual([mine.vault]);
+    expect(useChain.getState().launches.map((l) => l.vault)).toEqual([cvnt.vault, mine.vault]);
+  });
+
+  it("is not dropped by a discovery that no longer sees it (its log left the window, or the scan began before)", () => {
+    useChain.getState().rememberLaunch(mine);
+    rememberLaunches(net, [cvnt]);
+    expect(kept()).toEqual([mine.vault]);
+  });
+
+  it("adds what discovery finds adopted, but never a recorded launch or one not adopted", () => {
+    const other = { ...mine, vault: "0x00000000000000000000000000000000000000f9" as const };
+    rememberLaunches(net, [cvnt, { ...mine, adopted: false }, other]);
+    expect(kept()).toEqual([other.vault]);
+  });
+
+  it("keeps nothing on a dev chain", () => {
+    useChain.setState({ net: { ...net, key: "local", caps: { devChain: true } } as unknown as Network });
+    useChain.getState().rememberLaunch(mine);
+    expect(store.size).toBe(0);
   });
 });

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { AUCTION_FLOOR, AUCTION_TICK, DEFAULT_BIDS, auctionPrice, defaultLaunchSpec, poolIdOf, testnetBids, testnetLaunchSpec } from "./launch";
+import { AUCTION_FLOOR, AUCTION_TICK, DEFAULT_BIDS, WALLET_START_DELAY, auctionPrice, defaultLaunchSpec, launchRecordOf, poolIdOf, testnetBids, testnetLaunchSpec } from "./launch";
 import { PRESETS } from "./terms";
 
 describe("launch helpers", () => {
@@ -53,3 +53,16 @@ describe("launch helpers", () => {
   });
 });
 
+describe("launchRecordOf: what a browser keeps for a launch it adopted from the Launch page", () => {
+  it("starts the record at the registration, the start delay and one block before the auction opened", () => {
+    const l = {
+      vault: "0x00000000000000000000000000000000000000a1",
+      token: "0x00000000000000000000000000000000000000b2",
+      symbol: "AUDT",
+      auction: "0x00000000000000000000000000000000000000c3",
+      startBlock: 1_000_051n,
+    } as const;
+    expect(launchRecordOf(l)).toEqual({ vault: l.vault, token: l.token, symbol: "AUDT", auction: l.auction, createdAtBlock: 1_000_051 - WALLET_START_DELAY - 1, adopted: true });
+    expect(launchRecordOf({ ...l, startBlock: 3n }).createdAtBlock).toBe(0);
+  });
+});

@@ -29,6 +29,7 @@ import {
   createLaunchVault,
   defaultLaunchSpec,
   deployLaunchToken,
+  launchRecordOf,
   migrate,
   ownBids,
   readLaunchPlan,
@@ -254,7 +255,11 @@ export default function LaunchPage() {
     setSale(null);
     setConfirmAbandon(false);
     setPhase(s?.phase ?? "terms");
-    if (s?.launch && (s.phase === "migrated" || s.phase === "seeded")) void selectVault(s.launch.vault);
+    if (s?.launch && (s.phase === "migrated" || s.phase === "seeded")) {
+      // kept for the picker too, for a launch adopted before this browser remembered launches itself
+      useChain.getState().rememberLaunch(launchRecordOf(s.launch));
+      void selectVault(s.launch.vault);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [deskKey]);
   useEffect(() => {
@@ -391,6 +396,9 @@ export default function LaunchPage() {
       setSupportBefore(Number(have));
       rec.record(beatOf(o, "anyone", "The vault adopts the launch liquidity", () => `Support starts at ${pct(Number(have))}`), { toast: true });
       setPhase("migrated");
+      // Remembered now, not when a later scan happens to see it: its registration log may already have left the window
+      // discovery reads (a tab closed during the auction and opened again later), and then no reload would list it.
+      useChain.getState().rememberLaunch(launchRecordOf(l));
       return l.vault;
     });
     if (vaultAddr) {

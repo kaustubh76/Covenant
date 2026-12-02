@@ -12,7 +12,8 @@ import { forgetScans } from "@/chain/logs";
 import { type LaunchRecord, type Network, type NetworkKey, firstChoice, isNetworkKey } from "@/chain/network";
 import { openPlayground, resetPlayground } from "@/chain/playground";
 import { sanitizeLaunches } from "@/chain/remembered";
-import { type Party, StepFailed, isAddressParty } from "@/chain/tx";
+import { type Party, StepFailed, isAddressParty, onSent } from "@/chain/tx";
+import { keepsSent, rememberSentTx, stepName } from "@/lib/sentTxs";
 import { UnsupportedQuote, type VaultView, readVaultView } from "@/chain/view";
 import { type DiscoveredWallet, discoverWallets, requestAccount, switchWalletTo, walletChainId, walletMessage, watchWallet } from "@/chain/wallet";
 import { type SavePoint, type SnapRecord, type StoredSavePoints, afterRevert, sanitizeStored, snapshotId, stillListed } from "@/chain/snapguard";
@@ -139,6 +140,11 @@ interface ChainState {
   disconnectWallet(): void;
   switchWalletChain(): Promise<void>;
   selectVault(vault: Address): Promise<void>;
+  /**
+   * A launch this browser adopted itself (the Launch page): kept at once, so it stays in the picker after any reload, even
+   * one long after its registration log left the recent window that discovery scans.
+   */
+  rememberLaunch(record: LaunchRecord): void;
   run<T>(label: string, job: (ctx: ChainCtx, rec: Recorder) => Promise<T>, opts?: RunOptions): Promise<T | undefined>;
   record(beats: BeatInput | BeatInput[], opts?: { toast?: boolean }): void;
   dismissToast(): void;
@@ -175,6 +181,8 @@ let refreshSeq = 0;
 /** Bumped by every connect: one that finds itself superseded after an await stops, so it never commits another network. */
 let connectSeq = 0;
 let quiet = 0;
+/** The action running now (run's label): the transactions it sends, its steps included, are kept under its name. */
+let acting: string | null = null;
 /** Actions asked for and not yet finished, including the one running: busy stays set until the last one ends. */
 let queued = 0;
 let queue: Promise<unknown> = Promise.resolve();
@@ -214,11 +222,23 @@ function knownLaunches(net: Network): LaunchRecord[] {
   return [...(net.runtime?.launches ?? []), ...rememberedLaunches(net)].filter((l) => !seen.has(l.vault.toLowerCase()) && !!seen.add(l.vault.toLowerCase()));
 }
 
-/** Remember the adopted launches not in the runtime records, the latest 20, writing only when that set changes. */
-function rememberLaunches(net: Network, launches: LaunchRecord[]) {
+/**
+ * Remember the adopted launches not in the runtime records, the latest 20, writing only when that set changes. Merged
+ * with what is kept already: a launch remembered while a discovery was under way (the Launch page's own) is not dropped
+ * by that discovery's older answer, and one whose log has left the scanned window stays. Discovery checks each kept
+ * record against the factory before it is listed, so keeping one costs a read, never a wrong entry.
+ */
+export function rememberLaunches(net: Network, launches: LaunchRecord[]) {
   if (net.caps.devChain) return;
   const recorded = new Set((net.runtime?.launches ?? []).map((l) => l.vault.toLowerCase()));
-  const mine = launches.filter((l) => l.adopted && !recorded.has(l.vault.toLowerCase())).slice(-20);
+  const byVault = new Map<string, LaunchRecord>();
+  for (const l of [...rememberedLaunches(net), ...launches.filter((x) => x.adopted)]) {
+    const id = l.vault.toLowerCase();
+    if (recorded.has(id)) continue;
+    byVault.delete(id); // the newest record of a vault goes last, so the latest 20 keep it
+    byVault.set(id, { ...l, adopted: true });
+  }
+  const mine = [...byVault.values()].slice(-20);
   const value = mine.length ? JSON.stringify(mine) : null;
   if (value !== load(launchesKey(net.key))) save(launchesKey(net.key), value);
 }
@@ -608,6 +628,14 @@ export const useChain = create<ChainState>((set, get) => ({
     set({ role });
   },
 
+  rememberLaunch(record) {
+    const net = get().net;
+    if (!net || net.caps.devChain) return;
+    rememberLaunches(net, [{ ...record, adopted: true }]);
+    const id = record.vault.toLowerCase();
+    if (!get().launches.some((l) => l.vault.toLowerCase() === id)) set({ launches: [...get().launches, { ...record, adopted: true }] });
+  },
+
   async selectVault(vault) {
     const key = get().netKey;
     if (key) save(vaultKey(key), vault);
@@ -640,6 +668,7 @@ export const useChain = create<ChainState>((set, get) => ({
         if (opts.quiet) quiet++;
         set({ busy: label });
         const rec: Recorder = { record: (b, o) => get().record(b, o), progress: (l) => set({ busy: l }) };
+        acting = label;
         try {
           return await job(ctx, rec);
         } catch (e) {
@@ -650,6 +679,7 @@ export const useChain = create<ChainState>((set, get) => ({
           get().record({ actor: "anyone", title: label, ok: false, error }, { toast: true });
           return undefined;
         } finally {
+          acting = null;
           if (opts.quiet) quiet--;
           // Read the chain again before the buttons come back, so they never act on the numbers from before the action.
           // Capped, so a slow node cannot leave the app busy.
@@ -738,6 +768,14 @@ export const useChain = create<ChainState>((set, get) => ({
     });
   },
 }));
+
+// Every transaction the app sends from this browser on a public chain, an action's steps included (an approval, a
+// launch's token, each bid's exit), goes in the list the ledger's "Yours" reads. The action's own line, recorded after
+// its last step, then names its transaction (lib/sentTxs.ts).
+onSent((ctx, n) => {
+  if (!keepsSent(ctx.net.caps)) return;
+  rememberSentTx(ctx.net.chainId, { hash: n.hash, title: `${acting ?? "Transaction"} · ${stepName(n.functionName)}`, ok: n.ok, by: "You", at: Date.now() });
+});
 
 /**
  * Add a save point. On a chain that says what it holds, the stored list is the truth (another tab may have added or

@@ -98,6 +98,28 @@ const DEV_FEES = { maxFeePerGas: 0n, maxPriorityFeePerGas: 0n } as const;
  */
 export const devTxFields = (ctx: ChainCtx, gas: bigint = DEV_GAS) => (ctx.net.caps.devChain ? { gas, ...DEV_FEES } : {});
 
+/** A transaction this app sent and saw mined: one of an action's steps (an approval, a launch's token), or the action. */
+export interface SentNote {
+  hash: Hex;
+  functionName: string;
+  ok: boolean;
+}
+let sentListener: ((ctx: ChainCtx, note: SentNote) => void) | null = null;
+/**
+ * Hear of every transaction the app sends once it is mined, the steps an action takes on the way included: the
+ * ledger's "Yours" lists each, where the activity feed tells the action once (store/chain.ts).
+ */
+export function onSent(listener: typeof sentListener) {
+  sentListener = listener;
+}
+export function noteSent(ctx: ChainCtx, note: SentNote) {
+  try {
+    sentListener?.(ctx, note);
+  } catch {
+    /* keeping a record never fails a send */
+  }
+}
+
 /**
  * A sent transaction's receipt. Anvil mines on send, so a dev chain's receipt is read once before falling back to
  * polling, which would first ask for the block number.
@@ -185,6 +207,7 @@ export async function send<const abi extends Abi, fn extends ContractFunctionNam
     if (why) return { ok: false, hash, error: why };
     throw e;
   }
+  noteSent(ctx, { hash, functionName: (call as { functionName: string }).functionName, ok: receipt.status === "success" });
   if (receipt.status === "success") return { ok: true, value: pre.value, hash, receipt };
   if (pre.error) return { ok: false, hash, receipt, error: pre.error };
   // Passed the pre-flight but failed when mined: something changed in between. Replay it at its parent block.
