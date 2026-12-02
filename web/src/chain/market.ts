@@ -7,7 +7,8 @@ import { poolSwapTestAbi, testTokenAbi } from "./abi.generated";
 import type { Actor } from "./accounts";
 import type { ChainCtx } from "./client";
 import { MAX_SQRT_PRICE, MIN_SQRT_PRICE, sqrtPriceLimitAt, sqrtX96ToFloat, tickAtSqrt, toPool, toPrice } from "./price";
-import { type Outcome, type SendOptions, must, send, simulate, untilVisible } from "./tx";
+import type { DescribeContext } from "./errors";
+import { type AnyCall, type Outcome, type SendOptions, must, send, simulate, simulateAfter, untilVisible } from "./tx";
 import { readSqrtPrice } from "./view";
 import type { VaultView } from "./view";
 
@@ -19,8 +20,12 @@ export type Pool = Pick<VaultView, "key" | "poolId" | "quoteIs0" | "token">;
 /** ETH a public-chain buy leaves in the wallet for gas. */
 const GAS_RESERVE = parseEther("0.002");
 
-/** Mint (dev chain) and approve so `who` can pay `amount` of the token into the router. */
-async function fundTokens(ctx: ChainCtx, who: Actor, token: Address, amount: bigint) {
+/**
+ * Mint (dev chain) and approve so `who` can pay `amount` of the token into the router. On a public chain the wallet pays
+ * for the approval, so `next`, the swap it is for, is simulated after the approval first: its refusal is returned, with
+ * nothing sent. Null when the swap can go ahead.
+ */
+async function fundTokens(ctx: ChainCtx, who: Actor, token: Address, amount: bigint, next: AnyCall, describe?: DescribeContext): Promise<Outcome | null> {
   const me = ctx.address(who);
   const router = ctx.net.manifest.swapRouter as Address;
   const [bal, allowance] = await Promise.all([
@@ -35,11 +40,18 @@ async function fundTokens(ctx: ChainCtx, who: Actor, token: Address, amount: big
   }
   // A real wallet approves the router for this sale only; dev chains keep the open allowance their demos rely on.
   const approval = ctx.net.caps.devChain ? maxUint256 : amount;
-  if (allowance >= amount) return;
-  must(await send(ctx, who, { address: token, abi: testTokenAbi, functionName: "approve", args: [router, approval] }), "approve");
+  if (allowance >= amount) return null;
+  const approve = { address: token, abi: testTokenAbi, functionName: "approve", args: [router, approval] } as const;
+  // Dev chains are left as they were: their approvals cost nothing, and a forced swap there must still be mined.
+  if (!ctx.net.caps.devChain) {
+    const pre = await simulateAfter(ctx, who, [approve], next, describe);
+    if (pre && !pre.ok) return pre;
+  }
+  must(await send(ctx, who, approve), "approve");
   // Mined, but a public RPC's next answer can come from a node a block behind, where the sale would be refused as
   // unapproved: wait until the allowance reads back.
   await untilVisible(ctx, async () => (await ctx.pub.readContract({ address: token, abi: testTokenAbi, functionName: "allowance", args: [me, router] })) >= amount);
+  return null;
 }
 
 /** What a swap's caller pays in currency0, from the router's BalanceDelta (amount0 in the high 128 bits; negative is owed). */
@@ -70,7 +82,11 @@ export function swapCall(ctx: ChainCtx, pool: Pool, buy: boolean, amountIn: bigi
 
 /** Exact-input swap. `buy`: pay quote, receive tokens (the token's price rises). */
 export async function swap(ctx: ChainCtx, pool: Pool, who: Actor, buy: boolean, amountIn: bigint, limitPriceTick?: number, opts?: SendOptions): Promise<Outcome> {
-  if (!buy) await fundTokens(ctx, who, pool.token, amountIn);
+  if (!buy) {
+    // a sale its approval would not save: refused before the approval is sent
+    const refused = await fundTokens(ctx, who, pool.token, amountIn, swapCall(ctx, pool, false, amountIn, limitPriceTick), opts?.describe);
+    if (refused) return refused;
+  }
   const nativeIn = buy && pool.quoteIs0; // native ETH is always currency0
   // A public chain's wallet holds real (testnet) ETH: a budget beyond its balance is cut to what it can spend, keeping
   // some for gas. The router hands back whatever the price limit leaves unspent.

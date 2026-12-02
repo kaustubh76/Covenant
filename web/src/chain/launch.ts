@@ -38,7 +38,7 @@ import { decodeRevert } from "./errors";
 import type { LaunchRecord } from "./network";
 import type { Terms } from "./terms";
 import { latest, reach } from "./time";
-import { type Party, devTxFields, must, noteSent, receiptFor, send, sendRetrying, untilVisible } from "./tx";
+import { type Party, StepFailed, devTxFields, must, noteSent, receiptFor, send, sendRetrying, simulateAfter, untilVisible } from "./tx";
 
 export const Q96 = 2n ** 96n;
 /** CCA prices are quote per token, Q96. The suite's auctions floor at 1.0 and step in 1/64ths. */
@@ -318,54 +318,83 @@ export async function registerAuction(ctx: ChainCtx, spec: LaunchSpec, token: Ad
   const m = ctx.net.manifest;
   if (1e7 % spec.durationBlocks !== 0 || spec.durationBlocks % 2 !== 0) throw new Error("auction length must split 1e7 mps evenly over two halves");
   const total = spec.auctionSupply + spec.lpReserve;
-  must(await send(ctx, spec.issuer, { address: token, abi: testTokenAbi, functionName: "approve", args: [m.lbpStrategy, total] }), "approve");
-  // Mined; but on a public chain the next answer can come from a node a block behind, where the registration would be
-  // refused for an allowance it has not seen yet.
-  const allowance = () => ctx.pub.readContract({ address: token, abi: testTokenAbi, functionName: "allowance", args: [ctx.address(spec.issuer), m.lbpStrategy] });
-  await untilVisible(ctx, async () => (await allowance()) >= total);
+  const key = launchPoolKey(ctx, spec, token);
+  const poolId = poolIdOf(key);
+  const registered = () => ctx.pub.readContract({ address: m.lbpStrategy, abi: lbpStrategyAbi, functionName: "registeredPoolIds", args: [poolId] });
 
-  // The registration lands in the next block; the auction opens `startDelay` blocks after that.
-  const { number } = await latest(ctx);
-  const startBlock = number + 1n + BigInt(spec.startDelay);
-  const endBlock = startBlock + BigInt(spec.durationBlocks);
-  const half = spec.durationBlocks / 2;
-  const mps = 1e7 / spec.durationBlocks;
-  const auctionParams = encodeAbiParameters(AUCTION_PARAMETERS, [
-    {
+  // Registered already: a resumed launch whose registration was mined but never recorded (its receipt wait timed out,
+  // the page reloaded). It is read back from its auction, rather than approved and registered again, which the strategy
+  // would refuse every time.
+  const found = await registered();
+  if (found !== zeroAddress) {
+    const read = <T>(functionName: "startBlock" | "endBlock" | "floorPrice" | "tickSpacing") => ctx.pub.readContract({ address: found, abi: ccaAbi, functionName }) as Promise<T>;
+    const [startBlock, endBlock, floorPrice, tickSpacing] = await Promise.all([read<bigint>("startBlock"), read<bigint>("endBlock"), read<bigint>("floorPrice"), read<bigint>("tickSpacing")]);
+    return { vault, token, symbol: spec.symbol, auction: found, key, poolId, startBlock: BigInt(startBlock), endBlock: BigInt(endBlock), floorPrice: BigInt(floorPrice), auctionTick: BigInt(tickSpacing) };
+  }
+
+  // The registration, for the block after `number`: the auction opens `startDelay` blocks after it lands.
+  const registration = (number: bigint) => {
+    const startBlock = number + 1n + BigInt(spec.startDelay);
+    const endBlock = startBlock + BigInt(spec.durationBlocks);
+    const half = spec.durationBlocks / 2;
+    const mps = 1e7 / spec.durationBlocks;
+    const auctionParams = encodeAbiParameters(AUCTION_PARAMETERS, [
+      {
+        currency: zeroAddress,
+        tokensRecipient: ctx.address(spec.treasury),
+        fundsRecipient: m.lbpStrategy,
+        startBlock,
+        endBlock,
+        claimBlock: endBlock + 10n,
+        tickSpacing: spec.auctionTick,
+        validationHook: zeroAddress,
+        floorPrice: spec.floorPrice,
+        requiredCurrencyRaised: 0n,
+        auctionStepsData: encodePacked(["uint24", "uint40", "uint24", "uint40"], [mps, half, mps, half]),
+      },
+    ]);
+    const migratorParams = {
+      token,
       currency: zeroAddress,
-      tokensRecipient: ctx.address(spec.treasury),
-      fundsRecipient: m.lbpStrategy,
-      startBlock,
-      endBlock,
-      claimBlock: endBlock + 10n,
-      tickSpacing: spec.auctionTick,
-      validationHook: zeroAddress,
-      floorPrice: spec.floorPrice,
-      requiredCurrencyRaised: 0n,
-      auctionStepsData: encodePacked(["uint24", "uint40", "uint24", "uint40"], [mps, half, mps, half]),
-    },
-  ]);
-  const migratorParams = {
-    token,
-    currency: zeroAddress,
-    migrationBlock: endBlock + 1n,
-    reservedTokenAmountForLP: spec.lpReserve,
-    recipient: ctx.address(spec.treasury),
-    positionRecipient: vault,
-    poolParameters: { fee: spec.fee, tickSpacing: spec.tickSpacing, hook: m.hook },
-    positionDefinitions: encodeAbiParameters(POSITION_DEFINITIONS, [[]]),
-    lpAllocationSchedule: encodeAbiParameters(ALLOCATION_SCHEDULE, [[{ lowerThreshold: 0n, rate: spec.lpRateMps }]]),
+      migrationBlock: endBlock + 1n,
+      reservedTokenAmountForLP: spec.lpReserve,
+      recipient: ctx.address(spec.treasury),
+      positionRecipient: vault,
+      poolParameters: { fee: spec.fee, tickSpacing: spec.tickSpacing, hook: m.hook },
+      positionDefinitions: encodeAbiParameters(POSITION_DEFINITIONS, [[]]),
+      lpAllocationSchedule: encodeAbiParameters(ALLOCATION_SCHEDULE, [[{ lowerThreshold: 0n, rate: spec.lpRateMps }]]),
+    };
+    const call = {
+      address: m.lbpStrategy,
+      abi: lbpStrategyAbi,
+      functionName: "initializeDistribution",
+      args: [token, total, encodeAbiParameters(MIGRATOR_PARAMETERS, [migratorParams, auctionParams]), zeroHash],
+    } as const;
+    return { call, startBlock, endBlock };
   };
+
+  const approve = { address: token, abi: testTokenAbi, functionName: "approve", args: [m.lbpStrategy, total] } as const;
+  const allowance = () => ctx.pub.readContract({ address: token, abi: testTokenAbi, functionName: "allowance", args: [ctx.address(spec.issuer), m.lbpStrategy] });
+  // A resumed launch may have approved already, before a declined or refused registration: not asked again.
+  if ((await allowance()) < total) {
+    // On a public chain the wallet pays for the approval: the registration it is for is simulated after it first, and a
+    // refusal stops here, with nothing sent.
+    if (!ctx.net.caps.devChain) {
+      const pre = await simulateAfter(ctx, spec.issuer, [approve], registration((await latest(ctx)).number).call);
+      if (pre && !pre.ok) throw new StepFailed("initializeDistribution", pre);
+    }
+    must(await send(ctx, spec.issuer, approve), "approve");
+    // Mined; but on a public chain the next answer can come from a node a block behind, where the registration would be
+    // refused for an allowance it has not seen yet.
+    await untilVisible(ctx, async () => (await allowance()) >= total);
+  }
+
+  const { call, startBlock, endBlock } = registration((await latest(ctx)).number);
   must(
     await sendRetrying(
       ctx,
       spec.issuer,
-      {
-        address: m.lbpStrategy,
-        abi: lbpStrategyAbi,
-        functionName: "initializeDistribution",
-        args: [token, total, encodeAbiParameters(MIGRATOR_PARAMETERS, [migratorParams, auctionParams]), zeroHash],
-      },
+      call,
       {},
       // the approval just above, not yet seen by the node that answered
       { retryIf: (o) => o.error?.name === "ERC20InsufficientAllowance" },
@@ -373,9 +402,7 @@ export async function registerAuction(ctx: ChainCtx, spec: LaunchSpec, token: Ad
     "initializeDistribution",
   );
 
-  const key = launchPoolKey(ctx, spec, token);
-  const poolId = poolIdOf(key);
-  const auction = await ctx.pub.readContract({ address: m.lbpStrategy, abi: lbpStrategyAbi, functionName: "registeredPoolIds", args: [poolId] });
+  const auction = await registered();
   if (auction === zeroAddress) throw new Error("the strategy did not register the auction");
   return { vault, token, symbol: spec.symbol, auction, key, poolId, startBlock, endBlock, floorPrice: spec.floorPrice, auctionTick: spec.auctionTick };
 }

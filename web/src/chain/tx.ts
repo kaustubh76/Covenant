@@ -161,6 +161,47 @@ export async function simulate<const abi extends Abi, fn extends ContractFunctio
   }
 }
 
+/** Any contract call, loosely typed: a step's setup (an approval) and the call it is for are of different contracts. */
+export interface AnyCall {
+  address: Address;
+  abi: Abi;
+  functionName: string;
+  args: readonly unknown[];
+  value?: bigint;
+}
+
+/**
+ * Pre-flight with setup: the `setup` calls (an approval not sent yet), then `call`, from `party`, in one simulated next
+ * block on top of the latest. A step that must approve first asks this before the approval goes out, so a call that
+ * would be refused costs no approval. Null when the node cannot simulate blocks (no eth_simulateV1): nothing is known,
+ * and the caller carries on as before, `send` still simulating the call itself before it goes out.
+ */
+export async function simulateAfter(ctx: ChainCtx, party: Party, setup: AnyCall[], call: AnyCall, describe?: DescribeContext): Promise<Outcome | null> {
+  const account = partyAddress(ctx, party);
+  try {
+    const latest = await ctx.pub.getBlock({ blockTag: "latest" });
+    const [block] = await ctx.pub.simulateBlocks({
+      // pinned to the block just read, as preflight() is: a public RPC's head moves on, and overrides behind it are refused
+      blockNumber: latest.number,
+      blocks: [
+        {
+          blockOverrides: { number: latest.number + 1n, time: latest.timestamp + 1n },
+          calls: [...setup, call].map((c) => ({ account, to: c.address, abi: c.abi, functionName: c.functionName, args: c.args, value: c.value })),
+        },
+      ],
+    } as never);
+    const calls = (block as unknown as { calls: { status: string; result?: unknown; error?: unknown }[] }).calls;
+    const failed = calls.find((c) => c.status !== "success");
+    if (failed) return { ok: false, error: decodeRevert(failed.error, describe) };
+    return { ok: true, value: calls[calls.length - 1]?.result };
+  } catch (e) {
+    // A node that did not answer is not a verdict, but it is a reason to stop, as for any pre-flight; a node that cannot
+    // simulate blocks at all leaves it to the caller.
+    const why = classify(e);
+    return why ? { ok: false, error: why } : null;
+  }
+}
+
 /**
  * Simulate, then send from `party` and wait for the receipt. A call that would revert is not sent. On the local chain
  * `force` sends it anyway, so the failure is mined with a hash and the pre-flight says why; a public chain never does,

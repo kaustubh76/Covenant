@@ -1,5 +1,19 @@
+import { type Address, type Hex, RawContractError, encodeErrorResult, zeroAddress } from "viem";
 import { describe, expect, it } from "vitest";
-import { AUCTION_FLOOR, AUCTION_TICK, DEFAULT_BIDS, WALLET_START_DELAY, auctionPrice, defaultLaunchSpec, launchRecordOf, poolIdOf, testnetBids, testnetLaunchSpec } from "./launch";
+import type { ChainCtx } from "./client";
+import {
+  AUCTION_FLOOR,
+  AUCTION_TICK,
+  DEFAULT_BIDS,
+  WALLET_START_DELAY,
+  auctionPrice,
+  defaultLaunchSpec,
+  launchRecordOf,
+  poolIdOf,
+  registerAuction,
+  testnetBids,
+  testnetLaunchSpec,
+} from "./launch";
 import { PRESETS } from "./terms";
 
 describe("launch helpers", () => {
@@ -64,5 +78,90 @@ describe("launchRecordOf: what a browser keeps for a launch it adopted from the 
     } as const;
     expect(launchRecordOf(l)).toEqual({ vault: l.vault, token: l.token, symbol: "AUDT", auction: l.auction, createdAtBlock: 1_000_051 - WALLET_START_DELAY - 1, adopted: true });
     expect(launchRecordOf({ ...l, startBlock: 3n }).createdAtBlock).toBe(0);
+  });
+});
+
+const ME = "0x00000000000000000000000000000000000000a1" as Address;
+const LBP = "0x00000000000000000000000000000000000000d4" as Address;
+const HOOK = "0x00000000000000000000000000000000000000e5" as Address;
+const TOKEN = "0x00000000000000000000000000000000000000f6" as Address;
+const VAULT = "0x0000000000000000000000000000000000000017" as Address;
+const AUCTION = "0x0000000000000000000000000000000000000028" as Address;
+const TX = `0x${"11".repeat(32)}` as Hex;
+const INSUFFICIENT = encodeErrorResult({
+  abi: [{ type: "error", name: "ERC20InsufficientBalance", inputs: [{ name: "sender", type: "address" }, { name: "balance", type: "uint256" }, { name: "needed", type: "uint256" }] }],
+  errorName: "ERC20InsufficientBalance",
+  args: [ME, 0n, 1n],
+});
+
+/**
+ * A public chain with the issuer's wallet connected, where LBPStrategy holds `registered` for the launch's pool (zero if
+ * none yet) and the issuer has approved it for `allowance`. The node simulates an approval and the registration after it
+ * as `refusal` says; `sent` keeps every transaction the wallet signs.
+ */
+function issuerChain(o: { allowance: bigint; registered?: Address; refusal?: Hex }) {
+  const sent: { functionName: string; args: readonly unknown[] }[] = [];
+  let allowance = o.allowance;
+  let registered = o.registered ?? zeroAddress;
+  const ctx = {
+    net: { key: "base-sepolia", name: "Base Sepolia", caps: { devChain: false }, manifest: { lbpStrategy: LBP, hook: HOOK } },
+    signer: ME,
+    walletChainId: null,
+    address: () => ME,
+    pub: {
+      readContract: async ({ functionName }: { functionName: string }) => {
+        const answers: Record<string, unknown> = { registeredPoolIds: registered, allowance, startBlock: 150n, endBlock: 1_150n, floorPrice: 7n, tickSpacing: 3n };
+        if (!(functionName in answers)) throw new Error(`unexpected read: ${functionName}`);
+        return answers[functionName];
+      },
+      getBlock: async () => ({ number: 100n, timestamp: 1_000n }),
+      simulateBlocks: async () => [{ calls: [{ status: "success" }, o.refusal ? { status: "failure", error: new RawContractError({ data: o.refusal }) } : { status: "success" }] }],
+      simulateContract: async () => ({ result: undefined }),
+      estimateContractGas: async () => 100_000n,
+      waitForTransactionReceipt: async () => ({ status: "success", transactionHash: TX, blockNumber: 101n }),
+    },
+    wallet: () => ({
+      account: { address: ME },
+      writeContract: async (tx: { functionName: string; args: readonly unknown[] }) => {
+        sent.push(tx);
+        if (tx.functionName === "approve") allowance = tx.args[1] as bigint;
+        if (tx.functionName === "initializeDistribution") registered = AUCTION;
+        return TX;
+      },
+    }),
+  } as unknown as ChainCtx;
+  return { ctx, sent };
+}
+
+describe("registerAuction from a wallet on a public chain", () => {
+  const spec = testnetLaunchSpec(PRESETS.standard, { name: "Audit Launch", symbol: "AUD" });
+  const total = spec.auctionSupply + spec.lpReserve;
+
+  it("approves exactly the launch's tokens, then registers", async () => {
+    const { ctx, sent } = issuerChain({ allowance: 0n });
+    const l = await registerAuction(ctx, spec, TOKEN, VAULT);
+    expect(sent.map((t) => t.functionName)).toEqual(["approve", "initializeDistribution"]);
+    expect(sent[0].args).toEqual([LBP, total]);
+    expect(l.auction).toBe(AUCTION);
+    expect(l.startBlock).toBe(100n + 1n + BigInt(spec.startDelay));
+  });
+
+  it("is refused before its approval when the registration would be: the wallet signs nothing", async () => {
+    const { ctx, sent } = issuerChain({ allowance: 0n, refusal: INSUFFICIENT });
+    await expect(registerAuction(ctx, spec, TOKEN, VAULT)).rejects.toThrow(/initializeDistribution failed: ERC20InsufficientBalance/);
+    expect(sent).toHaveLength(0);
+  });
+
+  it("on a resume after an approval, registers without approving again", async () => {
+    const { ctx, sent } = issuerChain({ allowance: total });
+    await registerAuction(ctx, spec, TOKEN, VAULT);
+    expect(sent.map((t) => t.functionName)).toEqual(["initializeDistribution"]);
+  });
+
+  it("on a resume after a registration that was mined but not recorded, reads it back and sends nothing", async () => {
+    const { ctx, sent } = issuerChain({ allowance: 0n, registered: AUCTION });
+    const l = await registerAuction(ctx, spec, TOKEN, VAULT);
+    expect(sent).toHaveLength(0);
+    expect(l).toMatchObject({ auction: AUCTION, token: TOKEN, vault: VAULT, startBlock: 150n, endBlock: 1_150n, floorPrice: 7n, auctionTick: 3n });
   });
 });

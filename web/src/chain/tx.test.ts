@@ -1,8 +1,8 @@
-import { type Address, type Hex, RawContractError, UserRejectedRequestError, WaitForTransactionReceiptTimeoutError, zeroAddress } from "viem";
+import { type Address, type Hex, HttpRequestError, MethodNotFoundRpcError, RawContractError, UserRejectedRequestError, WaitForTransactionReceiptTimeoutError, encodeErrorResult, zeroAddress } from "viem";
 import { describe, expect, it } from "vitest";
-import { covenantVaultAbi } from "./abi.generated";
+import { covenantVaultAbi, testTokenAbi } from "./abi.generated";
 import type { ChainCtx } from "./client";
-import { send, sendRetrying, untilVisible } from "./tx";
+import { send, sendRetrying, simulateAfter, untilVisible } from "./tx";
 
 const ME = "0x00000000000000000000000000000000000000a1" as Address;
 const HASH = `0x${"11".repeat(32)}` as Hex;
@@ -192,5 +192,60 @@ describe("untilVisible", () => {
     let n = 0;
     expect(await untilVisible(dev, async () => (n++, false))).toBe(false);
     expect(n).toBe(1);
+  });
+});
+
+/** A public chain whose node simulates blocks with `answer`; `asked` keeps what it was asked. */
+function simulatingChain(answer: () => Promise<unknown>) {
+  const asked: unknown[] = [];
+  const ctx = {
+    net: { key: "base-sepolia", name: "Base Sepolia", caps: { devChain: false } },
+    signer: ME,
+    address: () => ME,
+    pub: {
+      getBlock: async () => ({ number: 100n, timestamp: 1_000n }),
+      simulateBlocks: async (args: unknown) => (asked.push(args), answer()),
+    },
+  } as unknown as ChainCtx;
+  return { ctx, asked };
+}
+const approval = { address: zeroAddress, abi: testTokenAbi, functionName: "approve", args: [ME, 1n] } as const;
+const NOT_CURATOR = encodeErrorResult({ abi: [{ type: "error", name: "NotCurator", inputs: [] }], errorName: "NotCurator" });
+
+describe("simulateAfter: a call checked after the approval it needs, before either is sent", () => {
+  it("runs the approval and the call in one block, the next on top of the latest, from the same account", async () => {
+    const { ctx, asked } = simulatingChain(async () => [{ calls: [{ status: "success" }, { status: "success", result: 7n }] }]);
+    expect(await simulateAfter(ctx, "holder", [approval], poke)).toEqual({ ok: true, value: 7n });
+    const a = asked[0] as { blockNumber: bigint; blocks: { blockOverrides: unknown; calls: { account: Address; functionName: string }[] }[] };
+    expect(a.blockNumber).toBe(100n);
+    expect(a.blocks[0].blockOverrides).toEqual({ number: 101n, time: 1_001n });
+    expect(a.blocks[0].calls.map((c) => c.functionName)).toEqual(["approve", "poke"]);
+    expect(a.blocks[0].calls.every((c) => c.account === ME)).toBe(true);
+  });
+
+  it("returns the call's own refusal, decoded, when the approval would pass", async () => {
+    const { ctx } = simulatingChain(async () => [{ calls: [{ status: "success" }, { status: "failure", error: new RawContractError({ data: NOT_CURATOR }) }] }]);
+    const o = await simulateAfter(ctx, "holder", [approval], poke);
+    expect(o?.ok).toBe(false);
+    expect(o?.error?.name).toBe("NotCurator");
+  });
+
+  it("returns the approval's failure when the approval itself would fail", async () => {
+    const { ctx } = simulatingChain(async () => [{ calls: [{ status: "failure", error: new RawContractError({ data: "0x7939f424" }) }, { status: "success" }] }]);
+    expect((await simulateAfter(ctx, "holder", [approval], poke))?.error?.name).toBe("TransferFromFailed");
+  });
+
+  it("knows nothing, and says so with null, on a node that cannot simulate blocks", async () => {
+    const { ctx } = simulatingChain(async () => {
+      throw new MethodNotFoundRpcError(new Error("the method eth_simulateV1 does not exist"));
+    });
+    expect(await simulateAfter(ctx, "holder", [approval], poke)).toBeNull();
+  });
+
+  it("stops on a node that did not answer, without calling it a refusal", async () => {
+    const { ctx } = simulatingChain(async () => {
+      throw new HttpRequestError({ url: "https://rpc.example", details: "fetch failed" });
+    });
+    expect((await simulateAfter(ctx, "holder", [approval], poke))?.error?.name).toBe("NoAnswer");
   });
 });

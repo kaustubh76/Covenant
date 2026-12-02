@@ -2,21 +2,22 @@
 // what the browser does on Base Sepolia, with the launch's key standing in for the wallet. No Anvil controls are used.
 
 import { readFileSync } from "node:fs";
-import { type Hex, parseEther } from "viem";
+import { type Address, type Hex, parseEther } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { beforeAll, describe, expect, inject, it } from "vitest";
 import { manifestPath, runtimePath } from "../scripts/lib/localchain";
-import { covenantVaultAbi } from "../src/chain/abi.generated";
+import { covenantVaultAbi, testTokenAbi } from "../src/chain/abi.generated";
 import { type ChainCtx, createChainCtx } from "../src/chain/client";
 import { discoverLaunches } from "../src/chain/discover";
 import { readHistory } from "../src/chain/history";
-import { NEVER } from "../src/chain/launch";
+import { NEVER, createLaunchVault, deployLaunchToken, registerAuction, testnetLaunchSpec } from "../src/chain/launch";
 import { swap } from "../src/chain/market";
 import { type Runtime, networkOf, parseManifest } from "../src/chain/network";
 import { moveEverything, softRug } from "../src/chain/plans";
 import { preflight } from "../src/chain/preflight";
 import { planRestore } from "../src/chain/scenarios/restore";
 import { send } from "../src/chain/tx";
+import { PRESETS } from "../src/chain/terms";
 import { type VaultView, readVaultView } from "../src/chain/view";
 
 const skip = inject("forkSkip");
@@ -79,6 +80,60 @@ describe.skipIf(!!skip)("Base Sepolia, rehearsed on a fork, through the app's pu
     const o = await swap(ctx, await readVaultView(ctx, v.address), "market", false, parseEther("1"));
     expect(o.ok).toBe(true);
     expect(o.hash).toBeDefined();
+  });
+
+  it("refuses a sale the pool would refuse before its approval: the wallet's nonce and allowance stay as they were", async () => {
+    const now = await readVaultView(ctx, v.address);
+    const me = ctx.signer as Address;
+    const allowance = () => ctx.pub.readContract({ address: now.token, abi: testTokenAbi, functionName: "allowance", args: [me, ctx.net.manifest.swapRouter as Address] });
+    const nonce = () => ctx.pub.getTransactionCount({ address: me });
+    const [n0, a0] = [await nonce(), await allowance()];
+    // more than the router may take now, so the sale needs an approval; its price limit above the price now, so the pool
+    // refuses it outright
+    const o = await swap(ctx, now, "market", false, a0 + parseEther("1"), now.spotTick + 200);
+    expect(o.ok).toBe(false);
+    expect(o.error?.name).toBe("PriceLimitAlreadyExceeded");
+    expect(o.hash).toBeUndefined();
+    expect(await nonce()).toBe(n0);
+    expect(await allowance()).toBe(a0);
+  });
+
+  it("registers a launch whose approval is already there with one transaction, and finds it again with none", async () => {
+    const spec = testnetLaunchSpec(PRESETS.standard, { name: "Fork Resume Launch", symbol: "FRES", durationBlocks: 32, startDelay: 2 });
+    const token = await deployLaunchToken(ctx, spec);
+    const vault = await createLaunchVault(ctx, spec, token);
+    const me = ctx.signer as Address;
+    const nonce = () => ctx.pub.getTransactionCount({ address: me });
+    // what a declined or refused registration leaves behind: its approval, mined
+    const approved = await send(ctx, spec.issuer, { address: token, abi: testTokenAbi, functionName: "approve", args: [ctx.net.manifest.lbpStrategy, spec.auctionSupply + spec.lpReserve] });
+    expect(approved.ok).toBe(true);
+    const n0 = await nonce();
+    const l = await registerAuction(ctx, spec, token, vault);
+    expect(await nonce()).toBe(n0 + 1);
+    // a resume after that registration, mined but never recorded: read back, nothing sent
+    const again = await registerAuction(ctx, spec, token, vault);
+    expect(await nonce()).toBe(n0 + 1);
+    expect(again).toMatchObject({ auction: l.auction, startBlock: l.startBlock, endBlock: l.endBlock, floorPrice: l.floorPrice, auctionTick: l.auctionTick });
+  });
+
+  it("refuses a registration its approval would not save, before the approval", async () => {
+    const spec = testnetLaunchSpec(PRESETS.standard, { name: "Fork Refused Launch", symbol: "FREF", durationBlocks: 32, startDelay: 2 });
+    const token = await deployLaunchToken(ctx, spec);
+    const vault = await createLaunchVault(ctx, spec, token);
+    const me = ctx.signer as Address;
+    // one token gone from the issuer: the strategy's pull of the whole launch would fail
+    const moved = await send(ctx, spec.issuer, { address: token, abi: testTokenAbi, functionName: "transfer", args: ["0x000000000000000000000000000000000000dEaD", 1n] });
+    expect(moved.ok).toBe(true);
+    const nonce = () => ctx.pub.getTransactionCount({ address: me });
+    const n0 = await nonce();
+    const refused = await registerAuction(ctx, spec, token, vault).then(
+      () => null,
+      (e: Error) => e,
+    );
+    expect(refused?.message).toMatch(/^initializeDistribution failed: /);
+    console.log(`fork-test refused registration: ${refused?.message}`);
+    expect(await nonce()).toBe(n0);
+    expect(await ctx.pub.readContract({ address: token, abi: testTokenAbi, functionName: "allowance", args: [me, ctx.net.manifest.lbpStrategy] })).toBe(0n);
   });
 
   it("has nothing to restore while support holds", async () => {
