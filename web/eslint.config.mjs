@@ -18,6 +18,8 @@ const eslintConfig = [
       "out/**",
       "build/**",
       "next-env.d.ts",
+      // npm run audit:writes: browser profiles, screenshots and its report
+      ".audit-writes/**",
     ],
   },
 ];

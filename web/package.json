@@ -21,7 +21,8 @@
     "relayer:fund": "tsx scripts/fund-relayer.ts",
     "ledger": "tsx scripts/ledger.ts",
     "verify:records": "tsx scripts/verify-records.ts",
-    "audit:ui": "tsx scripts/audit-ui.ts"
+    "audit:ui": "tsx scripts/audit-ui.ts",
+    "audit:writes": "tsx scripts/audit-writes.ts"
   },
   "dependencies": {
     "clsx": "^2.1.1",
